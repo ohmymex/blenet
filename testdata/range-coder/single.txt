@@ -1,0 +1,4 @@
+# input-len 1
+# output-len 0
+input 41
+output

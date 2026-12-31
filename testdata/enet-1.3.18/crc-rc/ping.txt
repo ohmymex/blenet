@@ -1,0 +1,11 @@
+# enet-upstream=lsalzman/enet 1.3.18 (commit 5aa1b68)
+# scenario=ping mode=crc-rc crc=1 rc=1
+# format: seq dir phase t_ms len hex | decode
+# nondeterministic: connectID, sentTime, session, t_ms (and checksum bytes covering them)
+0 C->S handshake 1.362 38 cfff5f9588d41d6c837b88b1fdf1df576b939eeefcbc0a3e8a642656d33a64168ebb64108385 | peer=0xfff flags=SC sess=0 sent=0x5f95 crc=0x88d41d6c raw_body=48 cmds=[CONNECT(ch=255,rseq=1,A,opid=0,mtu=1392,win=65536,chs=2,cid=0x1e36d644,data=0)]
+1 S->C handshake 4.015 33 c0005f9885ed42f5847a89b0fdf41c0b3e1a08d9e7eabb69b4240e77e2225a34c9 | peer=0x000 flags=SC sess=0 sent=0x5f98 crc=0x85ed42f5 raw_body=44 cmds=[VERIFY_CONNECT(ch=255,rseq=1,A,opid=0,mtu=1392,win=65536,chs=2,cid=0x1e36d644)]
+2 C->S handshake 6.568 20 80005f9a3af7041a01ff000100015f9885ff0002 | peer=0x000 flags=S sess=0 sent=0x5f9a crc=0x3af7041a cmds=[ACK(ch=255,rseq=1,ack=1,sent=0x5f98),PING(ch=255,rseq=2,A)]
+3 S->C handshake 8.955 14 00000efa4a4d01ff000200025f9a | peer=0x000 flags=- sess=0 crc=0x0efa4a4d cmds=[ACK(ch=255,rseq=2,ack=2,sent=0x5f9a)]
+4 C->S ping 35.485 12 80005fb7ea29cd7b85ff0003 | peer=0x000 flags=S sess=0 sent=0x5fb7 crc=0xea29cd7b cmds=[PING(ch=255,rseq=3,A)]
+5 S->C ping 38.039 14 0000778755bf01ff000300035fb7 | peer=0x000 flags=- sess=0 crc=0x778755bf cmds=[ACK(ch=255,rseq=3,ack=3,sent=0x5fb7)]
+# summary: datagrams=6 c2s=3 s2c=3 server_intercept=3 ok=1
