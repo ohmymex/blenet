@@ -1,0 +1,6 @@
+namespace examples.echo_client
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: echo_client HOST PORT MESSAGE")
+    2
+}

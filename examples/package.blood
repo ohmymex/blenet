@@ -1,0 +1,5 @@
+Package {
+    name: "examples"
+    caps: [.Net, .Clock, .Random, .Env, .Stdio]
+    deps: [Dep { name: "blenet", caps: [.Net, .Clock, .Random] }]
+}

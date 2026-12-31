@@ -1,0 +1,14 @@
+namespace bench
+
+/// CRC32 over 1392 bytes, the default ENet MTU (`Config.mtu`), so one call covers a full datagram.
+pub fn bench_crc32_1392(mut b: std.perf.Bencher) -> u64 {
+    let datagram: Vec<u8> = Vec.with_capacity(1392)
+    for i in 0u64..1392 {
+        datagram.push(((i * 31 + 7) & 0xFF).to_u8())
+    }
+    let acc: u64 = 0
+    while b.step() {
+        acc = acc ^ blenet.crc32(datagram).to_u64()
+    }
+    acc
+}
