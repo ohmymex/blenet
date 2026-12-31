@@ -1,0 +1,357 @@
+namespace blenet
+
+priv fn rejected_field(c: Config) -> str {
+    let r = try Engine.new(c)
+    if r.err() is .Some(Error.InvalidConfig { field }) { return field }
+    ""
+}
+
+test "new engine rejects out-of-range config fields" {
+    assert rejected_field(Config { peer_count: 0 }) == "peer_count"
+    assert rejected_field(Config { peer_count: 4096 }) == "peer_count"
+    assert rejected_field(Config { peer_count: 4, channel_limit: 256 }) == "channel_limit"
+    assert rejected_field(Config { peer_count: 4, mtu: 575 }) == "mtu"
+    assert rejected_field(Config { peer_count: 4, mtu: 4097 }) == "mtu"
+    assert rejected_field(Config { peer_count: 4, duplicate_peers: 0 }) == "duplicate_peers"
+    assert rejected_field(Config { peer_count: 4, event_quota: 0 }) == "event_quota"
+    assert rejected_field(Config { peer_count: 4095 }) == ""
+}
+
+test "ids from another engine or an ended connection are refused" {
+    let a = Engine.new(Config { peer_count: 2, instance_tag: 1 })?
+    let b = Engine.new(Config { peer_count: 2, instance_tag: 2 })?
+    let id = fixture_connect(mut a, 0, fixture_addr(9000), 2, 0x11223344)
+    assert (try b.peer_info(id)).err() == .Some(Error.WrongHost)
+    a.reset_peer(id)?
+    assert (try a.peer_info(id)).err() == .Some(Error.StalePeer)
+    let again = fixture_connect(mut a, 0, fixture_addr(9000), 2, 0x55667788)
+    assert again != id
+    assert a.peer_info(again)?.state == .Connected
+}
+
+test "config validation follows field order and accepts both MTU bounds" {
+    assert rejected_field(Config { peer_count: 0, mtu: 0 }) == "peer_count"
+    assert rejected_field(Config { peer_count: 1, channel_limit: 0 }) == "channel_limit"
+    assert rejected_field(Config { peer_count: 1, maximum_packet_size: 0 }) == "maximum_packet_size"
+    assert rejected_field(Config { peer_count: 1, maximum_waiting_data: 0 }) == "maximum_waiting_data"
+    assert rejected_field(Config { peer_count: 1, outgoing_quota: 0 }) == "outgoing_quota"
+    assert rejected_field(Config { peer_count: 1, duplicate_peers: 4096 }) == "duplicate_peers"
+    assert rejected_field(Config { peer_count: 1, mtu: 576, channel_limit: 1 }) == ""
+    let e = Engine.new(Config { peer_count: 1, mtu: 4096, compressor: .RangeCoder })?
+    assert e.range_coder.is_some()
+}
+
+test "fresh slots carry enet_host_create and enet_peer_reset defaults" {
+    let e = Engine.new(Config { peer_count: 2, mtu: 1200 })?
+    assert e.range_coder.is_none()
+    let p = e.peers[1]
+    assert p.incoming_peer_id == 1 && p.outgoing_peer_id == 0x0FFF
+    assert p.incoming_session_id == 0xFF && p.outgoing_session_id == 0xFF
+    assert p.state == .Disconnected && p.generation == 1
+    assert p.packet_throttle == 32 && p.packet_throttle_limit == 32
+    assert p.packet_throttle_interval == 5000
+    assert p.packet_throttle_acceleration == 2 && p.packet_throttle_deceleration == 2
+    assert p.ping_interval == 500 && p.timeout_limit == 32
+    assert p.timeout_minimum == 5000 && p.timeout_maximum == 30000
+    assert p.round_trip_time == 500 && p.round_trip_time_variance == 0
+    assert p.mtu == 1200 && p.window_size == 65536
+    assert p.unsequenced_window.len() == 32
+    assert e.stats().connected_peers == 0
+}
+
+test "reset keeps session ids and wraps the generation" {
+    let e = Engine.new(Config { peer_count: 1 })?
+    e.peers[0].incoming_session_id = 2
+    e.peers[0].outgoing_session_id = 1
+    e.peers[0].generation = 0xFFFFFFFF
+    peer_reset(mut e, 0)
+    assert e.peers[0].incoming_session_id == 2
+    assert e.peers[0].outgoing_session_id == 1
+    assert e.peers[0].generation == 0
+    assert (try e.peer_info(peer_id_of(e, 0))).err() == .Some(Error.StalePeer)
+}
+
+test "connected count follows state changes" {
+    let e = Engine.new(Config { peer_count: 1 })?
+    e.peers[0].incoming_bandwidth = 1
+    change_state(mut e, 0, .Connected)
+    assert e.connected_peers == 1 && e.bandwidth_limited_peers == 1
+    change_state(mut e, 0, .DisconnectLater)
+    assert e.stats().connected_peers == 1 && e.bandwidth_limited_peers == 1
+    change_state(mut e, 0, .Disconnecting)
+    assert e.connected_peers == 0 && e.bandwidth_limited_peers == 0
+    peer_reset(mut e, 0)
+    assert e.connected_peers == 0
+}
+
+test "immediate notify_connect raises Connected at once" {
+    let e = Engine.new(Config { peer_count: 2 })?
+    e.peers[0].state = .Connecting
+    e.peers[0].event_data = 42
+    notify_connect(mut e, 0, true)
+    assert e.peers[0].state == .Connected && e.event_ready()
+    assert e.poll_event() is .Some(.Connected { data: 42, .. })
+    assert !e.event_ready()
+    e.peers[1].state = .Connecting
+    notify_connect(mut e, 1, false)
+    assert e.peers[1].state == .ConnectionSucceeded
+    assert e.poll_event() is .Some(.Connected { peer, .. }) && peer.index() == 1
+    assert e.peers[1].state == .Connected
+}
+
+test "notify_disconnect resets half-open peers silently" {
+    let e = Engine.new(Config { peer_count: 1 })?
+    e.peers[0].state = .AcknowledgingConnect
+    notify_disconnect(mut e, 0, true, .Timeout)
+    assert e.peers[0].state == .Disconnected && e.poll_event().is_none()
+    let id = fixture_connect(mut e, 0, fixture_addr(9000), 1, 1)
+    e.peers[0].event_data = 6
+    notify_disconnect(mut e, 0, true, .Timeout)
+    assert e.peers[0].state == .Disconnected
+    assert e.poll_event() is .Some(.Disconnected { peer, data: 0, reason: .Timeout, .. }) && peer == id
+    let second = fixture_connect(mut e, 0, fixture_addr(9001), 1, 2)
+    e.peers[0].event_data = 9
+    notify_disconnect(mut e, 0, false, .Remote)
+    assert e.peers[0].state == .Zombie && e.peers[0].event_data == 0
+    e.peers[0].event_data = 77
+    assert e.poll_event() is .Some(.Disconnected { peer, data: 77, reason: .Remote, .. }) && peer == second
+    assert e.peers[0].state == .Disconnected
+}
+
+test "ready events come before dispatched events and only intercepts use the quota" {
+    let e = Engine.new(Config { peer_count: 2, event_quota: 1 })?
+    e.peers[0].state = .AcknowledgingConnect
+    notify_connect(mut e, 0, false)
+    assert e.peers[0].state == .ConnectionPending
+    let remote = fixture_addr(2222)
+    push_ready_event(mut e, .Intercepted { remote, bytes: [5] })
+    push_ready_event(mut e, .Intercepted { remote, bytes: [6] })
+    notify_connect(mut e, 1, true)
+    assert e.stats().dropped_events == 1
+    assert e.poll_event() is .Some(.Intercepted { bytes, .. }) && bytes[0] == 5
+    push_ready_event(mut e, .Intercepted { remote, bytes: [7] })
+    assert e.poll_event() is .Some(.Connected { peer, .. }) && peer.index() == 1
+    assert e.poll_event() is .Some(.Intercepted { bytes, .. }) && bytes[0] == 7
+    assert e.poll_event() is .Some(.Connected { peer, .. }) && peer.index() == 0
+    assert !e.event_ready() && e.poll_event().is_none()
+}
+
+test "set_timeout and set_ping_interval treat 0 as the default" {
+    let e = Engine.new(Config { peer_count: 1 })?
+    let id = fixture_connect(mut e, 0, fixture_addr(9000), 1, 10)
+    e.set_timeout(id, 10, 2000, 9000)?
+    e.set_ping_interval(id, 250)?
+    assert e.peers[0].timeout_limit == 10 && e.peers[0].timeout_minimum == 2000
+    assert e.peers[0].timeout_maximum == 9000 && e.peers[0].ping_interval == 250
+    e.set_timeout(id, 0, 0, 0)?
+    e.set_ping_interval(id, 0)?
+    assert e.peers[0].timeout_limit == 32 && e.peers[0].timeout_minimum == 5000
+    assert e.peers[0].timeout_maximum == 30000 && e.peers[0].ping_interval == 500
+}
+
+test "tx queue keeps separate datagrams after the source changes and clear reuses it" {
+    let q = TxQueue.new()
+    let src: Vec<u8> = [42]
+    tx_push(mut q, fixture_addr(123), src)
+    src[0] = 0
+    tx_push(mut q, fixture_addr(456), [1, 2])
+    assert q.len() == 2 && q.remote(1).port() == 456
+    assert q.datagram(0) == [42] && q.datagram(1) == [1, 2]
+    q.clear()
+    assert q.len() == 0
+    tx_push(mut q, fixture_addr(789), [])
+    assert q.len() == 1 && q.datagram(0).len() == 0
+}
+
+priv fn core_command(code: u8, body: blenet.wire.Body) -> blenet.wire.Command {
+    blenet.wire.Command {
+        header: blenet.wire.CommandHeader {
+            command: code,
+            acknowledge: code == 5 || code == 6,
+            unsequenced: code == 9,
+            channel_id: if code == 5 { 0xFF } else { 0 },
+            reliable_sequence_number: 0,
+        },
+        body,
+    }
+}
+
+test "setup numbers commands like enet_peer_setup_outgoing_command" {
+    let e = Engine.new(Config { peer_count: 1 })?
+    let _ = fixture_connect(mut e, 0, fixture_addr(42), 1, 7)
+    for seq in 1u16..=3 {
+        let i = queue_outgoing_command(mut e, 0, core_command(5, .Ping), NIL, 0, 0)
+        assert e.outgoing[i.to_u64()].command.header.reliable_sequence_number == seq
+        assert e.outgoing[i.to_u64()].queue_time == seq.to_u32()
+    }
+    let p = packet_create(mut e, [1, 2, 3])
+    let payload = blenet.wire.Span { offset: 0, len: 1 }
+    let unreliable = core_command(7, .SendUnreliable { unreliable_sequence_number: 0, payload })
+    let first = queue_outgoing_command(mut e, 0, unreliable, p, 0, 1)
+    let second = queue_outgoing_command(mut e, 0, unreliable, p, 1, 1)
+    assert e.outgoing[first.to_u64()].unreliable_sequence_number == 1
+    assert e.outgoing[second.to_u64()].command.body is .SendUnreliable { unreliable_sequence_number: 1, .. }
+    let rel = queue_outgoing_command(mut e, 0, core_command(6, .SendReliable { payload }), p, 0, 1)
+    assert e.outgoing[rel.to_u64()].reliable_sequence_number == 1
+    assert e.peers[0].channels[0].outgoing_unreliable_sequence_number == 0
+    let raw = core_command(9, .SendUnsequenced { unsequenced_group: 0, payload })
+    let i = queue_outgoing_command(mut e, 0, raw, p, 0, 1)
+    assert e.outgoing[i.to_u64()].reliable_sequence_number == 0
+    assert e.outgoing[i.to_u64()].unreliable_sequence_number == 0
+    assert e.outgoing[i.to_u64()].command.body is .SendUnsequenced { unsequenced_group: 1, .. }
+    assert e.peers[0].outgoing_unsequenced_group == 1
+    assert e.total_queued == 7 && e.outgoing[i.to_u64()].queue_time == 7
+    assert e.peers[0].outgoing_data_total == 46
+    assert e.packets[p.to_u64()].references == 4
+    assert list_items(e.outgoing_links, e.peers[0].outgoing_send_reliable_commands) == [rel]
+    assert list_items(e.outgoing_links, e.peers[0].outgoing_commands) == [0, 1, 2, first, second, i]
+    assert e.flush_needed
+}
+
+test "sequence numbers wrap at 65535 without trapping" {
+    let e = Engine.new(Config { peer_count: 1 })?
+    let _ = fixture_connect(mut e, 0, fixture_addr(42), 1, 7)
+    e.peers[0].channels[0].outgoing_reliable_sequence_number = 65535
+    e.total_queued = 0xFFFFFFFF
+    e.peers[0].outgoing_data_total = 0xFFFFFFFF
+    let payload = blenet.wire.Span { offset: 0, len: 0 }
+    let i = queue_outgoing_command(mut e, 0, core_command(6, .SendReliable { payload }), NIL, 0, 0)
+    assert e.outgoing[i.to_u64()].reliable_sequence_number == 0
+    assert e.total_queued == 0 && e.peers[0].outgoing_data_total == 5
+}
+
+test "packet quota returns on unused packet destruction or last peer reset" {
+    let e = Engine.new(Config { peer_count: 2 })?
+    let unused = packet_create(mut e, [0])
+    assert e.queued_bytes == 1
+    packet_destroy(mut e, unused)
+    assert e.queued_bytes == 0
+    let p = packet_create(mut e, [1, 2])
+    assert p == unused
+    let cmd = core_command(6, .SendReliable { payload: blenet.wire.Span { offset: 0, len: 2 } })
+    for slot in 0..2 {
+        let _ = fixture_connect(mut e, slot, fixture_addr(42), 1, 1)
+        let _ = queue_outgoing_command(mut e, slot, cmd, p, 0, 2)
+    }
+    peer_reset(mut e, 0)
+    assert e.queued_bytes == 2 && e.packets[p.to_u64()].references == 1
+    peer_reset(mut e, 1)
+    assert e.queued_bytes == 0 && e.packet_free.len() == 1
+    let next = queue_outgoing_command(mut e, 0, core_command(5, .Ping), NIL, 0, 0)
+    assert next == 1 && e.outgoing.len() == 2
+}
+
+priv fn core_receive(mut e: Engine, slot: u64, byte: u8) -> u32 {
+    let payload = blenet.wire.Span { offset: 6, len: 1 }
+    let command = core_command(6, .SendReliable { payload })
+    let i = incoming_alloc(mut e, IncomingCommand { command, delivery: .Reliable, data: [byte] })
+    list_insert_before(mut e.incoming_links, mut e.peers[slot].dispatched_commands, NIL, i)
+    e.peers[slot].total_waiting_data += 1
+    let state = e.peers[slot].state
+    dispatch_state(mut e, slot, state)
+    i
+}
+
+test "dispatch delivers received packets only for connected peers in round-robin order" {
+    let e = Engine.new(Config { peer_count: 3 })?
+    for slot in 0..3 { let _ = fixture_connect(mut e, slot, fixture_addr(42), 1, 1) }
+    change_state(mut e, 0, .DisconnectLater)
+    let _ = core_receive(mut e, 0, 0)
+    let _ = core_receive(mut e, 1, 1)
+    let _ = core_receive(mut e, 1, 2)
+    let _ = core_receive(mut e, 2, 3)
+    assert e.poll_event() is .Some(.Received { bytes, channel: 0, delivery: .Reliable, .. }) && bytes[0] == 1
+    assert e.poll_event() is .Some(.Received { bytes, .. }) && bytes[0] == 3
+    assert e.poll_event() is .Some(.Received { bytes, .. }) && bytes[0] == 2
+    assert e.poll_event().is_none()
+    assert e.peers[0].total_waiting_data == 1
+}
+
+test "peer_receive lowers total_waiting_data by at most its value" {
+    let e = Engine.new(Config { peer_count: 1 })?
+    let _ = fixture_connect(mut e, 0, fixture_addr(42), 1, 7)
+    let first = core_receive(mut e, 0, 8)
+    let keep = core_receive(mut e, 0, 9)
+    let last = core_receive(mut e, 0, 10)
+    remove_incoming_commands(mut e, 0, .Dispatched, first, last, keep)
+    assert list_items(e.incoming_links, e.peers[0].dispatched_commands) == [keep, last]
+    assert e.peers[0].total_waiting_data == 2
+    e.peers[0].total_waiting_data = 0
+    assert peer_receive(mut e, 0) is .Some(v) && v.1[0] == 9
+    assert e.peers[0].total_waiting_data == 0
+    assert core_receive(mut e, 0, 11) == keep
+}
+
+test "reset_peer raises no event and bumps the generation" {
+    let e = Engine.new(Config { peer_count: 1 })?
+    let id = fixture_connect(mut e, 0, fixture_addr(9000), 1, 1)
+    fixture_queue_ack(mut e, 0, 0, 1, 2)
+    let _ = core_receive(mut e, 0, 9)
+    e.reset_peer(id)?
+    assert !e.event_ready() && e.poll_event().is_none()
+    assert e.peers[0].generation == 2
+    assert e.peers[0].acknowledgements.is_empty() && e.peers[0].channels.is_empty()
+    assert e.incoming_free.len() == 1 && e.incoming[0].data.is_empty()
+    assert (try e.reset_peer(id)).err() == .Some(Error.StalePeer)
+}
+
+test "fixture datagrams preserve payloads and headers" {
+    let payload = blenet.wire.Span { offset: 6, len: 2 }
+    let cmd = core_command(6, .SendReliable { payload })
+    let bytes = fixture_datagram(42, 1, .Some(1000), [cmd], [[1, 2]])
+    let d = fixture_decode(bytes, false)
+    assert d.header.peer_id == 42 && d.header.session == 1 && d.header.sent_time == .Some(1000)
+    assert d.commands[0] == cmd && d.payloads[0] == fixture_hex("0102")
+    assert d.checksum.is_none()
+}
+
+test "reset unlinks queued dispatch and releases both channel queues" {
+    let e = Engine.new(Config { peer_count: 2 })?
+    let first = fixture_connect(mut e, 0, fixture_addr(5000), 1, 1)
+    let second = fixture_connect(mut e, 1, fixture_addr(5001), 1, 2)
+    let _ = core_receive(mut e, 0, 1)
+    let _ = core_receive(mut e, 1, 2)
+    let cmd = core_command(5, .Ping)
+    let reliable = incoming_alloc(mut e, IncomingCommand {
+        command: cmd, delivery: .Reliable, data: [7], fragment_count: 1, fragments: [1],
+    })
+    let other = incoming_alloc(mut e, IncomingCommand {
+        command: cmd, delivery: .Unreliable { unreliable_fragments: false }, data: [8],
+    })
+    list_insert_before(mut e.incoming_links, mut e.peers[0].channels[0].incoming_reliable_commands, NIL, reliable)
+    list_insert_before(mut e.incoming_links, mut e.peers[0].channels[0].incoming_unreliable_commands, NIL, other)
+    e.peers[0].total_waiting_data += 2
+    e.peers[0].unsequenced_window[31] = 0xFFFFFFFF
+    e.peers[0].round_trip_time = 9
+    e.peers[0].timeout_limit = 7
+    e.peers[0].continue_sending = true
+    e.reset_peer(first)?
+    assert e.incoming_free.len() == 3
+    assert e.incoming[reliable.to_u64()].fragments.is_empty()
+    assert e.incoming[other.to_u64()].data.is_empty()
+    assert e.peers[0].total_waiting_data == 0
+    assert e.peers[0].unsequenced_window[31] == 0 && !e.peers[0].continue_sending
+    assert e.peers[0].round_trip_time == 500 && e.peers[0].timeout_limit == 32
+    assert list_items(e.dispatch_links, e.dispatch_queue) == [1]
+    assert e.poll_event() is .Some(.Received { peer, .. }) && peer == second
+    let _ = fixture_connect(mut e, 0, fixture_addr(5002), 1, 3)
+    assert (try e.peer_info(first)).err() == .Some(Error.StalePeer)
+}
+
+test "resetting one peer leaves the other peer's outgoing list linked" {
+    let e = Engine.new(Config { peer_count: 2 })?
+    let first = fixture_connect(mut e, 0, fixture_addr(5000), 1, 1)
+    let _ = fixture_connect(mut e, 1, fixture_addr(5001), 1, 2)
+    let payload = blenet.wire.Span { offset: 0, len: 2 }
+    let cmd = core_command(6, .SendReliable { payload })
+    let p = packet_create(mut e, [7, 8])
+    let sent = queue_outgoing_command(mut e, 0, cmd, p, 0, 2)
+    list_remove(mut e.outgoing_links, mut e.peers[0].outgoing_send_reliable_commands, sent)
+    list_insert_before(mut e.outgoing_links, mut e.peers[0].sent_reliable_commands, NIL, sent)
+    let other = queue_outgoing_command(mut e, 1, cmd, p, 0, 2)
+    let _ = queue_outgoing_command(mut e, 0, core_command(5, .Ping), NIL, 0, 0)
+    e.reset_peer(first)?
+    assert e.outgoing_free.len() == 2
+    assert e.packets[p.to_u64()].references == 1 && e.queued_bytes == 2
+    assert list_items(e.outgoing_links, e.peers[1].outgoing_send_reliable_commands) == [other]
+}

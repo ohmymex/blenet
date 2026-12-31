@@ -1,0 +1,135 @@
+namespace blenet
+
+/// Port of enet_protocol_change_state (protocol.c).
+priv fn change_state(mut e: Engine, slot: u64, state: PeerState) {
+    if state == .Connected || state == .DisconnectLater {
+        peer_on_connect(mut e, slot)
+    } else {
+        peer_on_disconnect(mut e, slot)
+    }
+    e.peers[slot].state = state
+}
+
+priv fn enqueue_dispatch(mut e: Engine, slot: u64) {
+    if e.peers[slot].needs_dispatch { return }
+    list_insert_before(mut e.dispatch_links, mut e.dispatch_queue, NIL, slot.to_u32())
+    e.peers[slot].needs_dispatch = true
+}
+
+/// Port of enet_protocol_dispatch_state (protocol.c).
+priv fn dispatch_state(mut e: Engine, slot: u64, state: PeerState) {
+    change_state(mut e, slot, state)
+    enqueue_dispatch(mut e, slot)
+}
+
+@overflow(wrap)
+priv fn push_ready_event(mut e: Engine, move event: Event) {
+    if event is .Intercepted { .. } {
+        if e.intercepted_count >= e.config.event_quota {
+            e.dropped_events += 1
+            return
+        }
+        e.intercepted_count += 1
+    }
+    e.ready.push(move event)
+}
+
+priv fn connected_event(e: Engine, slot: u64) -> Event {
+    .Connected { peer: peer_id_of(e, slot), remote: e.peers[slot].address, data: e.peers[slot].event_data }
+}
+
+priv fn disconnected_event(e: Engine, slot: u64, data: u32) -> Event {
+    .Disconnected {
+        peer: peer_id_of(e, slot),
+        remote: e.peers[slot].address,
+        data,
+        reason: e.peers[slot].disconnect_reason,
+    }
+}
+
+/// Port of enet_protocol_notify_connect (protocol.c).
+priv fn notify_connect(mut e: Engine, slot: u64, immediate: bool) {
+    e.recalculate_bandwidth_limits = true
+    if immediate {
+        change_state(mut e, slot, .Connected)
+        let event = connected_event(e, slot)
+        push_ready_event(mut e, move event)
+    } else if e.peers[slot].state == .Connecting {
+        dispatch_state(mut e, slot, .ConnectionSucceeded)
+    } else {
+        dispatch_state(mut e, slot, .ConnectionPending)
+    }
+}
+
+/// Port of enet_protocol_notify_disconnect (protocol.c).
+priv fn notify_disconnect(mut e: Engine, slot: u64, immediate: bool, reason: DisconnectReason) {
+    let state = e.peers[slot].state
+    if state >= PeerState.ConnectionPending { e.recalculate_bandwidth_limits = true }
+    if state != .Connecting && state < PeerState.ConnectionSucceeded {
+        peer_reset(mut e, slot)
+        return
+    }
+    e.peers[slot].disconnect_reason = reason
+    if immediate {
+        let event = disconnected_event(e, slot, 0)
+        push_ready_event(mut e, move event)
+        peer_reset(mut e, slot)
+    } else {
+        e.peers[slot].event_data = 0
+        dispatch_state(mut e, slot, .Zombie)
+    }
+}
+
+/// Port of enet_peer_receive (peer.c).
+priv fn peer_receive(mut e: Engine, slot: u64) -> Option<(u8, Vec<u8>, Delivery)> {
+    let index = list_begin(e.peers[slot].dispatched_commands)
+    if index == NIL { return .None }
+    list_remove(mut e.incoming_links, mut e.peers[slot].dispatched_commands, index)
+    let i = index.to_u64()
+    let channel = e.incoming[i].command.header.channel_id
+    let delivery = e.incoming[i].delivery
+    let bytes = std.mem.take(mut e.incoming[i].data)
+    incoming_free(mut e, index)
+    e.peers[slot].total_waiting_data = e.peers[slot].total_waiting_data.saturating_sub(bytes.len())
+    .Some((channel, move bytes, delivery))
+}
+
+/// Port of enet_protocol_dispatch_incoming_commands (protocol.c).
+priv fn dispatch_incoming_commands(mut e: Engine) -> Option<Event> {
+    while !list_is_empty(e.dispatch_queue) {
+        let index = list_begin(e.dispatch_queue)
+        list_remove(mut e.dispatch_links, mut e.dispatch_queue, index)
+        let slot = index.to_u64()
+        e.peers[slot].needs_dispatch = false
+        match e.peers[slot].state {
+            .ConnectionPending | .ConnectionSucceeded => {
+                change_state(mut e, slot, .Connected)
+                return .Some(connected_event(e, slot))
+            },
+            .Zombie => {
+                e.recalculate_bandwidth_limits = true
+                let event = disconnected_event(e, slot, e.peers[slot].event_data)
+                peer_reset(mut e, slot)
+                return .Some(move event)
+            },
+            .Connected => {
+                let .Some((channel, bytes, delivery)) = peer_receive(mut e, slot) else { continue }
+                if !list_is_empty(e.peers[slot].dispatched_commands) { enqueue_dispatch(mut e, slot) }
+                return .Some(.Received { peer: peer_id_of(e, slot), channel, bytes: move bytes, delivery })
+            },
+            _ => {},
+        }
+    }
+    .None
+}
+
+/// Immediate events stop the receive pass. Deferred events run during dispatch.
+pub fn Engine.event_ready(e: Engine) -> bool { !e.ready.is_empty() }
+
+pub fn Engine.poll_event(mut e: Engine) -> Option<Event> {
+    if (try e.ready.remove(0)) is .Ok(event) {
+        if event is .Intercepted { .. } { e.intercepted_count = e.intercepted_count.wrapping_sub(1) }
+        return .Some(move event)
+    }
+    dispatch_incoming_commands(mut e)
+}
