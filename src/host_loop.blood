@@ -1,0 +1,64 @@
+namespace blenet
+
+priv const RECEIVE_ROUND_LIMIT: u64 = 256
+
+@derive(Copy, Eq, Show)
+priv enum SendAction { Retry, Keep, Drop }
+
+@derive(Copy, Eq, Show)
+priv enum RecvAction { Stop, Skip, Fail }
+
+/// Port of enet_time_get (unix.c/win32.c), sourced from monotonic Clock.now().
+priv fn now_ms_from_ns(ns: u64) -> u32 {
+    (ns / 1_000_000u64).to_u32()
+}
+
+priv fn host_now_ms() -> u32 needs { std.sys.Clock } {
+    now_ms_from_ns(std.sys.Clock.now())
+}
+
+// Clamp timeouts past ENet's half-range wrap limit instead of returning immediately.
+priv fn clamp_timeout(timeout_ms: u32) -> u32 {
+    if timeout_ms >= TIME_OVERFLOW { TIME_OVERFLOW - 1 } else { timeout_ms }
+}
+
+// Requires time_less(now, end). Always sleeps at least 1 ms because SimPoll.wait(0)
+// does not advance the virtual clock, and polls every 1 ms while tx data waits.
+@overflow(wrap)
+priv fn wait_ms(now: u32, end: u32, deadline: Option<u32>, tx_waiting: bool) -> u32 {
+    if tx_waiting { return 1 }
+    let ms = end - now
+    if deadline is .Some(d) {
+        if time_less_equal(d, now) { return 1 }
+        let dd = d - now
+        if dd < ms { ms = dd }
+    }
+    if ms == 0 { 1 } else { ms }
+}
+
+/// Port of enet_host_random (host.c).
+@overflow(wrap)
+priv fn host_random(mut state: u32) -> u32 {
+    state += 0x6D2B79F5u32
+    let n = state
+    n = (n ^ (n >> 15)) * (n | 1u32)
+    n ^= n + (n ^ (n >> 7)) * (n | 61u32)
+    n ^ (n >> 14)
+}
+
+priv fn send_action(e: std.sys.IoError) -> SendAction {
+    if e.kind is .WouldBlock { return .Keep }
+    if e.is_interrupted() { return .Retry }
+    if e.kind is .Other { code } && code == std.os.ENOBUFS { return .Keep }
+    .Drop
+}
+
+priv fn recv_action(e: std.sys.IoError) -> RecvAction {
+    if e.kind is .WouldBlock { return .Stop }
+    if e.is_interrupted() { return .Skip }
+    if e.kind is .Other { code } {
+        if code == std.os.ECONNRESET || code == std.os.ECONNREFUSED { return .Stop }
+        if code == std.os.EMSGSIZE { return .Skip }
+    }
+    .Fail
+}

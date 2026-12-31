@@ -1,0 +1,43 @@
+namespace blenet
+
+test "now_ms truncates nanoseconds like enet_time_get" {
+    assert now_ms_from_ns(999_999) == 0
+    assert now_ms_from_ns(1_000_000) == 1
+    assert now_ms_from_ns(0x1_0000_0004 * 1_000_000) == 4
+}
+
+test "host_random matches enet_host_random" {
+    let s: u32 = 0
+    assert host_random(mut s) == 0x4434B462
+    assert s == 0x6D2B79F5
+    assert host_random(mut s) == 0x00159C37
+    let t: u32 = 0x12345678
+    assert host_random(mut t) == 0x1B2CC72E
+}
+
+test "wait_ms stays between 1 ms and the time left" {
+    assert wait_ms(1000, 1010, .None, false) == 10
+    assert wait_ms(1000, 1010, .Some(1004), false) == 4
+    assert wait_ms(1000, 1010, .Some(1000), false) == 1
+    assert wait_ms(1000, 1010, .Some(990), false) == 1
+    assert wait_ms(1000, 1010, .Some(5000), true) == 1
+    assert wait_ms(0xFFFFFFF0, 0x10, .Some(0x5), false) == 0x15
+    assert clamp_timeout(0xFFFFFFFF) == TIME_OVERFLOW - 1
+    assert clamp_timeout(5000) == 5000
+}
+
+priv fn io(kind: std.sys.IoKind) -> std.sys.IoError { std.sys.IoError { kind, path: "" } }
+
+test "socket errors map to the 5aa1b68 actions" {
+    assert send_action(io(.WouldBlock)) == .Keep
+    assert send_action(io(.Other { code: std.os.ENOBUFS })) == .Keep
+    assert send_action(io(.Other { code: std.os.EINTR })) == .Retry
+    assert send_action(io(.Other { code: std.os.EHOSTUNREACH })) == .Drop
+    assert send_action(io(.Denied)) == .Drop
+    assert recv_action(io(.WouldBlock)) == .Stop
+    assert recv_action(io(.Other { code: std.os.ECONNRESET })) == .Stop
+    assert recv_action(io(.Other { code: std.os.ECONNREFUSED })) == .Stop
+    assert recv_action(io(.Other { code: std.os.EMSGSIZE })) == .Skip
+    assert recv_action(io(.Other { code: std.os.EINTR })) == .Skip
+    assert recv_action(io(.Invalid)) == .Fail
+}
