@@ -173,7 +173,7 @@ priv fn incoming_free(mut e: Engine, i: u32) {
 /// Port of enet_packet_create (packet.c).
 priv fn packet_create(mut e: Engine, bytes: [u8]) -> u32 {
     let packet = Packet { data: bytes.to_vec() }
-    e.queued_bytes = e.queued_bytes.wrapping_add(bytes.len())
+    e.queued_bytes += bytes.len()
     if (try e.packet_free.pop()) is .Ok(i) {
         e.packets[i.to_u64()] = move packet
         return i
@@ -186,7 +186,7 @@ priv fn packet_create(mut e: Engine, bytes: [u8]) -> u32 {
 /// Port of enet_packet_destroy (packet.c).
 priv fn packet_destroy(mut e: Engine, p: u32) {
     let i = p.to_u64()
-    e.queued_bytes = e.queued_bytes.wrapping_sub(e.packets[i].data.len())
+    e.queued_bytes -= e.packets[i].data.len()
     e.packets[i].data = []
     e.packet_free.push(p)
 }
@@ -294,7 +294,6 @@ priv fn peer_on_disconnect(mut e: Engine, slot: u64) {
 }
 
 /// Port of enet_peer_reset (peer.c).
-@overflow(wrap)
 priv fn peer_reset(mut e: Engine, slot: u64) {
     peer_on_disconnect(mut e, slot)
     e.peers[slot].outgoing_peer_id = blenet.wire.MAXIMUM_PEER_ID
@@ -343,7 +342,7 @@ priv fn peer_reset(mut e: Engine, slot: u64) {
     std.slice.fill(mut window, 0u32)
     // Leave needs_dispatch set until reset_queues has unlinked this slot.
     peer_reset_queues(mut e, slot)
-    e.peers[slot].generation += 1
+    e.peers[slot].generation = e.peers[slot].generation.wrapping_add(1)
 }
 
 /// Port of enet_peer_setup_outgoing_command (peer.c).
