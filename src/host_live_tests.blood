@@ -96,3 +96,24 @@ test "an oversized datagram on a real socket is skipped" {
         assert h.stats().received_datagrams == 1
     }
 }
+
+@tag("live", "native")
+test "host open enables SO_BROADCAST for 255.255.255.255 sends" {
+    provide { std.sys.Host } {
+        let h = Host.open(std.sys.SocketAddr.unspecified(0), Config { peer_count: 1 })?
+        defer { let _ = try h.close() }
+        let bcast = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([255u8, 255u8, 255u8, 255u8]), 19999)
+        let _ = h.connect(bcast, 1, 0)?
+        let _ = h.service(10)?
+        // Without SO_BROADCAST, kernels return EACCES (.Denied). Hosts without a
+        // broadcast route may return an unreachable or address error instead.
+        if h.last_send_error() is .Some(err) {
+            assert err.kind is .Other { code }
+                && (code == std.os.ENETUNREACH
+                    || code == std.os.EHOSTUNREACH
+                    || code == std.os.EADDRNOTAVAIL)
+        } else {
+            assert h.stats().send_failures == 0
+        }
+    }
+}
