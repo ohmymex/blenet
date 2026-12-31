@@ -14,7 +14,7 @@ jobs:
   blood-linux:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Install Blood
         run: sh tools/ci/install-blood.sh linux-x86_64
       - name: Fetch dependencies
@@ -29,7 +29,7 @@ jobs:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Install Blood
         run: sh tools/ci/install-blood.sh macos-arm64
       - name: Fetch dependencies
@@ -45,7 +45,7 @@ jobs:
     # status without failing the run until the platform phase makes it required.
     continue-on-error: true
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Install Blood
         shell: pwsh
         run: |
@@ -61,8 +61,12 @@ jobs:
           if ($want -ne $got) { throw "SHA-256 mismatch for $archive" }
           $dest = Join-Path $env:RUNNER_TEMP 'blood'
           Expand-Archive (Join-Path $tmp $archive) -DestinationPath $dest
-          Add-Content -Path $env:GITHUB_PATH -Value $dest
-          & (Join-Path $dest 'blood.exe') --version
+          # The zip may wrap the toolchain in a folder, so locate blood.exe.
+          $exe = Get-ChildItem -Path $dest -Recurse -Filter 'blood.exe' | Select-Object -First 1
+          if ($null -eq $exe) { throw "blood.exe not found in $archive" }
+          Get-ChildItem -Path $dest -Recurse -Depth 2 | Select-Object -ExpandProperty FullName
+          Add-Content -Path $env:GITHUB_PATH -Value $exe.DirectoryName
+          & $exe.FullName --version
       - name: Fetch dependencies
         run: blood pkg fetch
       - run: blood check
@@ -72,7 +76,7 @@ jobs:
   interop-harness:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Build upstream ENet and the reference peer
         run: sh tools/interop/build.sh "$RUNNER_TEMP/enet"
       - name: Loopback smoke test against upstream ENet
