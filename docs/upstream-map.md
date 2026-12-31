@@ -63,6 +63,8 @@ blenet follows `lsalzman/enet` commit `5aa1b68` (2026-12-21, version 1.3.18 plus
 | `enet_host_broadcast` | `host.c` | `blenet.Engine.broadcast` | `src/engine/send.blood` |
 | `enet_protocol_find_sent_reliable_command` | `protocol.c` | `blenet.find_sent_reliable_command` | `src/engine/ack.blood` |
 | `enet_protocol_remove_sent_reliable_command` | `protocol.c` | `blenet.remove_sent_reliable_command` | `src/engine/ack.blood` |
+| `enet_peer_throttle` | `peer.c` | `blenet.peer_throttle` | `src/engine/ack.blood` |
+| `enet_protocol_handle_acknowledge` | `protocol.c` | `blenet.handle_acknowledge` | `src/engine/ack.blood` |
 | `enet_host_connect` | `host.c` | `blenet.Engine.connect` | `src/engine/connect.blood` |
 | `enet_protocol_handle_connect` | `protocol.c` | `blenet.handle_connect` | `src/engine/connect.blood` |
 | `enet_protocol_handle_verify_connect` | `protocol.c` | `blenet.handle_verify_connect` | `src/engine/connect.blood` |

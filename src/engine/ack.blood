@@ -91,3 +91,101 @@ priv fn remove_sent_reliable_command(mut e: Engine, slot: u64, seq: u16, channel
 
     command_number
 }
+
+/// Port of enet_peer_throttle (peer.c).
+@overflow(wrap)
+priv fn peer_throttle(mut e: Engine, slot: u64, rtt: u32) -> i32 {
+    let last = e.peers[slot].last_round_trip_time
+    let variance = e.peers[slot].last_round_trip_time_variance
+    let limit = e.peers[slot].packet_throttle_limit
+    if last <= variance {
+        e.peers[slot].packet_throttle = limit
+        return 0
+    }
+    if rtt <= last {
+        let next = e.peers[slot].packet_throttle + e.peers[slot].packet_throttle_acceleration
+        e.peers[slot].packet_throttle = if next > limit { limit } else { next }
+        return 1
+    }
+    if rtt > last + 2 * variance {
+        let step = e.peers[slot].packet_throttle_deceleration
+        let throttle = e.peers[slot].packet_throttle
+        e.peers[slot].packet_throttle = if throttle > step { throttle - step } else { 0 }
+        return -1
+    }
+    0
+}
+
+/// Port of enet_protocol_handle_acknowledge (protocol.c).
+@overflow(wrap)
+priv fn handle_acknowledge(mut e: Engine, slot: u64, immediate: bool, command: blenet.wire.Command) -> Handled {
+    let .Acknowledge { received_reliable_sequence_number, received_sent_time } = command.body else { return .Stop }
+    let state = e.peers[slot].state
+    if state == .Disconnected || state == .Zombie { return .Continue }
+
+    let now = e.service_time
+    let sent = received_sent_time.to_u32() | (now & 0xFFFF0000)
+    if (sent & 0x8000) > (now & 0x8000) { sent -= 0x10000 }
+    if time_less(now, sent) { return .Continue }
+
+    let rtt = time_difference(now, sent)
+    if rtt == 0 { rtt = 1 }
+    if e.peers[slot].last_receive_time != 0 {
+        let _ = peer_throttle(mut e, slot, rtt)
+        let variance = e.peers[slot].round_trip_time_variance
+        e.peers[slot].round_trip_time_variance -= variance / 4
+        let mean = e.peers[slot].round_trip_time
+        if rtt >= mean {
+            let diff = rtt - mean
+            e.peers[slot].round_trip_time_variance += diff / 4
+            e.peers[slot].round_trip_time += diff / 8
+        } else {
+            let diff = mean - rtt
+            e.peers[slot].round_trip_time_variance += diff / 4
+            e.peers[slot].round_trip_time -= diff / 8
+        }
+    } else {
+        e.peers[slot].round_trip_time = rtt
+        e.peers[slot].round_trip_time_variance = (rtt + 1) / 2
+    }
+
+    let mean = e.peers[slot].round_trip_time
+    let variance = e.peers[slot].round_trip_time_variance
+    if mean < e.peers[slot].lowest_round_trip_time {
+        e.peers[slot].lowest_round_trip_time = mean
+    }
+    if variance > e.peers[slot].highest_round_trip_time_variance {
+        e.peers[slot].highest_round_trip_time_variance = variance
+    }
+    let epoch = e.peers[slot].packet_throttle_epoch
+    if epoch == 0 || time_difference(now, epoch) >= e.peers[slot].packet_throttle_interval {
+        e.peers[slot].last_round_trip_time = e.peers[slot].lowest_round_trip_time
+        let peak = e.peers[slot].highest_round_trip_time_variance
+        e.peers[slot].last_round_trip_time_variance = if peak == 0 { 1 } else { peak }
+        e.peers[slot].lowest_round_trip_time = mean
+        e.peers[slot].highest_round_trip_time_variance = variance
+        e.peers[slot].packet_throttle_epoch = now
+    }
+    e.peers[slot].last_receive_time = if now == 0 { 1 } else { now }
+    e.peers[slot].earliest_timeout = 0
+
+    let number = remove_sent_reliable_command(mut e, slot, received_reliable_sequence_number, command.header.channel_id)
+    match state {
+        .AcknowledgingConnect => {
+            if number != blenet.wire.COMMAND_VERIFY_CONNECT { return .Stop }
+            notify_connect(mut e, slot, immediate)
+        },
+        .Disconnecting => {
+            if number != blenet.wire.COMMAND_DISCONNECT { return .Stop }
+            notify_disconnect(mut e, slot, immediate, .Local)
+        },
+        .DisconnectLater => {
+            if !peer_has_outgoing_commands(e, slot) {
+                let data = e.peers[slot].event_data
+                let _ = peer_disconnect(mut e, slot, data)
+            }
+        },
+        _ => {},
+    }
+    .Continue
+}

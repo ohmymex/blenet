@@ -1,0 +1,246 @@
+namespace blenet
+
+priv fn ack_command(channel: u8, seq: u16, sent_time: u32) -> blenet.wire.Command {
+    blenet.wire.Command {
+        header: blenet.wire.CommandHeader {
+            command: blenet.wire.COMMAND_ACKNOWLEDGE,
+            channel_id: channel, reliable_sequence_number: seq,
+            acknowledge: false, unsequenced: false,
+        },
+        body: .Acknowledge {
+            received_reliable_sequence_number: seq, received_sent_time: sent_time.to_u16(),
+        },
+    }
+}
+
+priv fn ack_datagram(channel: u8, seq: u16, sent_time: u32) -> Vec<u8> {
+    fixture_datagram(0, 0, .None, [ack_command(channel, seq, sent_time)], [[]])
+}
+
+test "rtt follows the 1/8 and 1/4 gains" {
+    let e = Engine.new(Config { peer_count: 1 })?
+    let id = fixture_connect(mut e, 0, fixture_addr(9000), 1, 0)
+    e.send(id, 0, [1], .Reliable)?
+    let tx = TxQueue.new()
+    e.tick(10000, mut tx)
+    e.receive(10100, fixture_addr(9000), ack_datagram(0, 1, 10000))
+    assert e.peers[0].round_trip_time == 100
+    assert e.peers[0].round_trip_time_variance == 50
+    assert e.peers[0].last_round_trip_time == 100 && e.peers[0].packet_throttle_epoch == 10100
+    e.send(id, 0, [2], .Reliable)?
+    e.tick(10200, mut tx)
+    assert e.peers[0].next_timeout == 10500
+    e.receive(10260, fixture_addr(9000), ack_datagram(0, 2, 10200))
+    assert e.peers[0].round_trip_time_variance == 48
+    assert e.peers[0].round_trip_time == 95
+    assert e.peers[0].lowest_round_trip_time == 95 && e.peers[0].packet_throttle == 32
+    e.send(id, 0, [3], .Reliable)?
+    e.tick(15000, mut tx)
+    e.receive(15200, fixture_addr(9000), ack_datagram(0, 3, 15000))
+    assert e.peers[0].round_trip_time == 108 && e.peers[0].round_trip_time_variance == 62
+    assert e.peers[0].last_round_trip_time == 95 && e.peers[0].last_round_trip_time_variance == 62
+    assert e.peers[0].packet_throttle_epoch == 15200
+}
+
+test "connect to a black hole retransmits on schedule and times out at 31.5 s" {
+    let client = Engine.new(Config { peer_count: 1 })?
+    let id = client.connect(1000, fixture_addr(9000), 2, 0, 0xABCD)?
+    let d = drive_until_event(mut client, 1000)
+    assert d.sends == [1000, 1500, 2500, 4500, 8500, 16500]
+    assert d.now == 32500
+    assert d.event is .Some(.Disconnected { reason: .Timeout, data: 0, peer, .. }) && peer == id
+}
+
+test "sent time is rebuilt across the 16-bit wrap" {
+    let e = Engine.new(Config { peer_count: 1 })?
+    let id = fixture_connect(mut e, 0, fixture_addr(9000), 1, 0)
+    let tx = TxQueue.new()
+    e.send(id, 0, [1], .Reliable)?
+    e.tick(0xFFF0, mut tx)
+    e.receive(0x10005, fixture_addr(9000), ack_datagram(0, 1, 0xFFF0))
+    assert e.peers[0].round_trip_time == 21 && e.peers[0].round_trip_time_variance == 11
+    assert e.queued_bytes == 0
+}
+
+test "acks from the future are ignored" {
+    let e = Engine.new(Config { peer_count: 1 })?
+    let id = fixture_connect(mut e, 0, fixture_addr(9000), 1, 0)
+    let tx = TxQueue.new()
+    e.send(id, 0, [1], .Reliable)?
+    e.tick(0xFFF0, mut tx)
+    e.receive(0x10005, fixture_addr(9000), ack_datagram(0, 1, 0x10))
+    assert e.peers[0].last_receive_time == 0 && e.queued_bytes == 1
+    assert !list_is_empty(e.peers[0].sent_reliable_commands)
+}
+
+test "rtt and last receive time are at least one even at clock zero" {
+    let e = Engine.new(Config { peer_count: 1 })?
+    let id = fixture_connect(mut e, 0, fixture_addr(9000), 1, 0)
+    let tx = TxQueue.new()
+    e.send(id, 0, [1], .Reliable)?
+    e.tick(0, mut tx)
+    e.receive(0, fixture_addr(9000), ack_datagram(0, 1, 0))
+    assert e.peers[0].last_receive_time == 1 && e.peers[0].round_trip_time == 1
+    assert e.peers[0].round_trip_time_variance == 1 && e.queued_bytes == 0
+}
+
+test "removing a sent command updates windows, transit and next timeout" {
+    let e = Engine.new(Config { peer_count: 1 })?
+    let id = fixture_connect(mut e, 0, fixture_addr(9000), 1, 0)
+    let tx = TxQueue.new()
+    e.send(id, 0, [1, 2], .Reliable)?
+    e.tick(1000, mut tx)
+    e.send(id, 0, [3], .Reliable)?
+    e.tick(1020, mut tx)
+    assert e.peers[0].next_timeout == 1500
+    assert e.peers[0].channels[0].reliable_windows[0] == 2
+    e.receive(1030, fixture_addr(9000), ack_datagram(0, 1, 1000))
+    assert e.peers[0].next_timeout == 1520
+    assert e.peers[0].channels[0].reliable_windows[0] == 1
+    assert e.peers[0].channels[0].used_reliable_windows == 1
+    assert e.peers[0].reliable_data_in_transit == 1 && e.queued_bytes == 1
+    e.receive(1031, fixture_addr(9000), ack_datagram(0, 2, 1020))
+    assert e.peers[0].channels[0].reliable_windows[0] == 0
+    assert e.peers[0].channels[0].used_reliable_windows == 0
+    assert e.peers[0].reliable_data_in_transit == 0 && e.queued_bytes == 0
+}
+
+test "acks find retransmit-queued commands but leave unsent ones alone" {
+    let e = Engine.new(Config { peer_count: 1 })?
+    let id = fixture_connect(mut e, 0, fixture_addr(9000), 1, 0)
+    let tx = TxQueue.new()
+    e.send(id, 0, [1, 2], .Reliable)?
+    e.ping(id)?
+    e.tick(1000, mut tx)
+    e.send(id, 0, [3], .Reliable)?
+    e.service_time = 1500
+    assert !check_timeouts(mut e, 0, true)
+    assert e.peers[0].reliable_data_in_transit == 0 && e.peers[0].earliest_timeout == 1000
+    assert list_is_empty(e.peers[0].sent_reliable_commands)
+    e.receive(1501, fixture_addr(9000), ack_datagram(0, 1, 1000))
+    assert e.peers[0].reliable_data_in_transit == 0 && e.peers[0].earliest_timeout == 0
+    assert e.queued_bytes == 1
+    e.receive(1502, fixture_addr(9000), ack_datagram(0xFF, 1, 1000))
+    assert list_is_empty(e.peers[0].outgoing_commands)
+    e.receive(1503, fixture_addr(9000), ack_datagram(0, 2, 1000))
+    assert e.queued_bytes == 1 && !list_is_empty(e.peers[0].outgoing_send_reliable_commands)
+    e.tick(1504, mut tx)
+    assert fixture_decode(tx.datagram(1), false).payloads == [[3]]
+}
+
+test "acks drive the connect and disconnect states" {
+    let e = Engine.new(Config { peer_count: 1 })?
+    let id = fixture_connect(mut e, 0, fixture_addr(9000), 1, 0)
+    e.send(id, 0, [3], .Reliable)?
+    let tx = TxQueue.new()
+    e.tick(1000, mut tx)
+    change_state(mut e, 0, .DisconnectLater)
+    e.peers[0].event_data = 42
+    e.receive(1020, fixture_addr(9000), ack_datagram(0, 1, 1000))
+    assert e.peers[0].state == .Disconnecting && e.queued_bytes == 0
+    e.tick(1020, mut tx)
+    let cmd = fixture_decode(tx.datagram(1), false).commands[0]
+    assert cmd.body is .Disconnect { data: 42 }
+    assert handle_acknowledge(mut e, 0, true, ack_command(0xFF, 2, 1020)) == .Stop
+    assert !e.event_ready()
+    e.receive(1050, fixture_addr(9000), ack_datagram(0xFF, cmd.header.reliable_sequence_number, 1020))
+    assert e.poll_event() is .Some(.Disconnected { reason: .Local, data: 0, .. })
+    assert (try e.peer_info(id)).err() == .Some(Error.StalePeer)
+
+    change_state(mut e, 0, .AcknowledgingConnect)
+    assert handle_acknowledge(mut e, 0, true, ack_command(0xFF, 1, 1020)) == .Stop
+    assert !e.event_ready() && e.peers[0].state == .AcknowledgingConnect
+}
+
+test "packet throttle moves by acceleration and deceleration" {
+    let e = Engine.new(Config { peer_count: 1 })?
+    e.peers[0].last_round_trip_time = 100
+    e.peers[0].last_round_trip_time_variance = 10
+    e.peers[0].packet_throttle = 20
+    assert peer_throttle(mut e, 0, 90) == 1 && e.peers[0].packet_throttle == 22
+    e.peers[0].packet_throttle = 20
+    assert peer_throttle(mut e, 0, 121) == -1 && e.peers[0].packet_throttle == 18
+    assert peer_throttle(mut e, 0, 110) == 0 && e.peers[0].packet_throttle == 18
+    e.peers[0].packet_throttle = 1
+    assert peer_throttle(mut e, 0, 121) == -1 && e.peers[0].packet_throttle == 0
+    e.peers[0].last_round_trip_time = 5
+    assert peer_throttle(mut e, 0, 90) == 0 && e.peers[0].packet_throttle == 32
+}
+
+test "expired commands return to the front in their original order" {
+    let e = Engine.new(Config { peer_count: 1 })?
+    let id = fixture_connect(mut e, 0, fixture_addr(9000), 1, 0)
+    let tx = TxQueue.new()
+    for i in 0..3 { e.send(id, 0, [i.to_u8()], .Reliable)? }
+    e.tick(1000, mut tx)
+    e.send(id, 0, [3], .Reliable)?
+    e.tick(1500, mut tx)
+    assert tx.len() == 2
+    assert fixture_decode(tx.datagram(1), false).payloads == [[0], [1], [2], [3]]
+    assert e.peers[0].packets_lost == 3 && e.peers[0].reliable_data_in_transit == 4
+    assert e.peers[0].channels[0].reliable_windows[0] == 4
+}
+
+test "an ack releases a stalled window" {
+    let e = Engine.new(Config { peer_count: 1 })?
+    let id = fixture_connect(mut e, 0, fixture_addr(9000), 1, 0)
+    let tx = TxQueue.new()
+    e.send(id, 0, [1], .Reliable)?
+    e.tick(1000, mut tx)
+    e.peers[0].channels[0].outgoing_reliable_sequence_number = 28671
+    e.send(id, 0, [2], .Reliable)?
+    e.tick(1001, mut tx)
+    assert tx.len() == 1 && !list_is_empty(e.peers[0].outgoing_send_reliable_commands)
+    e.receive(1002, fixture_addr(9000), ack_datagram(0, 1, 1000))
+    assert e.next_deadline(1002) == .Some(1002)
+    e.tick(1002, mut tx)
+    assert tx.len() == 2
+    assert fixture_decode(tx.datagram(1), false).commands[0].header.reliable_sequence_number == 28672
+    assert e.peers[0].channels[0].used_reliable_windows == 0x80
+}
+
+test "handshake and retransmits work across the u32 time wrap" {
+    let server = Engine.new(Config { peer_count: 1, instance_tag: 1 })?
+    let client = Engine.new(Config { peer_count: 1, instance_tag: 2 })?
+    let tx = TxQueue.new()
+    let id = client.connect(0xFFFFFF00, fixture_addr(9000), 2, 42, 0xABCD)?
+    client.tick(0xFFFFFF00, mut tx)
+    server.receive(0xFFFFFF80, fixture_addr(9001), tx.datagram(0))
+    server.tick(0xFFFFFF80, mut tx)
+    client.receive(0, fixture_addr(9000), tx.datagram(1))
+    assert client.poll_event() is .Some(.Connected { .. })
+    client.tick(0, mut tx)
+    server.receive(0x20, fixture_addr(9001), tx.datagram(2))
+    assert server.poll_event() is .Some(.Connected { data: 42, .. })
+    assert server.peers[0].round_trip_time == 160
+    assert client.peer_info(id)?.state == .Connected
+
+    let black_hole = Engine.new(Config { peer_count: 1 })?
+    let start = 0xFFFFF000u32
+    let _ = black_hole.connect(start, fixture_addr(9000), 2, 0, 0xABCD)?
+    let d = drive_until_event(mut black_hole, start)
+    let offsets: Vec<u32> = []
+    for sent in d.sends { offsets.push(sent.wrapping_sub(start)) }
+    assert offsets == [0, 500, 1500, 3500, 7500, 15500]
+    assert d.now.wrapping_sub(start) == 31500
+    assert d.event is .Some(.Disconnected { reason: .Timeout, .. })
+}
+
+test "ack after clock wrap releases only the matching channel" {
+    let e = Engine.new(Config { peer_count: 1 })?
+    let id = fixture_connect(mut e, 0, fixture_addr(9000), 2, 0)
+    e.send(id, 0, [1], .Reliable)?
+    e.send(id, 1, [2, 3], .Reliable)?
+    let tx = TxQueue.new()
+    e.tick(0xFFFFFFF0, mut tx)
+    assert e.next_deadline(0xFFFFFFF0) == .Some(484)
+    e.receive(4, fixture_addr(9000), ack_datagram(1, 1, 0xFFFFFFF0))
+    assert e.peers[0].round_trip_time == 20
+    assert e.peers[0].reliable_data_in_transit == 1 && e.queued_bytes == 1
+    e.receive(5, fixture_addr(9000), ack_datagram(1, 1, 0xFFFFFFF0))
+    assert e.peers[0].channels[0].used_reliable_windows == 1 && e.queued_bytes == 1
+    e.tick(484, mut tx)
+    assert tx.len() == 2 && fixture_decode(tx.datagram(1), false).payloads == [[1]]
+    e.receive(494, fixture_addr(9000), ack_datagram(0, 1, 484))
+    assert e.queued_bytes == 0 && !peer_has_outgoing_commands(e, 0)
+}
