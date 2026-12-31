@@ -87,6 +87,9 @@ blenet follows `lsalzman/enet` commit `5aa1b68` (2026-12-21, version 1.3.18 plus
 | `enet_host_flush` | `protocol.c` | `blenet.Engine.flush` | `src/engine/tick.blood` |
 | `enet_peer_has_outgoing_commands` | `peer.c` | `blenet.peer_has_outgoing_commands` | `src/engine/disconnect.blood` |
 | `enet_peer_disconnect` | `peer.c` | `blenet.peer_disconnect` | `src/engine/disconnect.blood` |
+| `enet_peer_disconnect_now` | `peer.c` | `blenet.Engine.disconnect_now` | `src/engine/disconnect.blood` |
+| `enet_peer_disconnect_later` | `peer.c` | `blenet.Engine.disconnect_later` | `src/engine/disconnect.blood` |
+| `enet_protocol_handle_disconnect` | `protocol.c` | `blenet.handle_disconnect` | `src/engine/disconnect.blood` |
 | `enet_host_bandwidth_throttle` | `host.c` | `blenet.bandwidth_throttle` | `src/engine/bandwidth.blood` |
 | `enet_host_service` (send phase) | `protocol.c` | `blenet.Engine.tick` | `src/engine/tick.blood` |
 | `ENetHost` (protocol fields) | `include/enet/enet.h` | `blenet.Engine` | `src/engine/engine.blood` |
