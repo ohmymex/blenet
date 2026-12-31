@@ -1,0 +1,187 @@
+namespace blenet
+
+priv fn draw_command_datagram(mut t: std.Tape, mut packet: std.bytes.Bytes) {
+    let code = (1 + t.pick(12)).to_u8()
+    packet.push_u16_be(blenet.wire.HEADER_FLAG_SENT_TIME)
+    packet.push_u16_be(t.draw<u16>())
+    let flags = t.draw<u8>() & 0xC0
+    packet.push_byte(code | flags)
+    packet.push_byte(if t.bool() { 0u8 } else { t.draw<u8>() })
+    packet.push_u16_be(if t.bool() { 1u16 } else { t.draw<u16>() })
+
+    let body_end = 4 + blenet.wire.command_size(code)
+    while packet.len() < body_end { packet.push_byte(t.draw<u8>()) }
+    let limit = if t.bool() { 1400 - body_end } else { 48u64 }
+    let payload = t.bytes(limit)
+    packet.push_bytes(payload)
+    // Keep some lengths consistent so the cursor reaches the data handlers.
+    if t.bool() {
+        match code {
+            blenet.wire.COMMAND_SEND_RELIABLE => packet.put_u16_be(8, payload.len().to_u16()),
+            blenet.wire.COMMAND_SEND_UNRELIABLE | blenet.wire.COMMAND_SEND_UNSEQUENCED => {
+                packet.put_u16_be(10, payload.len().to_u16())
+            },
+            blenet.wire.COMMAND_SEND_FRAGMENT | blenet.wire.COMMAND_SEND_UNRELIABLE_FRAGMENT => {
+                packet.put_u16_be(10, payload.len().to_u16())
+                if t.bool() {
+                    packet.put_u16_be(8, (1 + t.pick(8)).to_u16())
+                    packet.put_u32_be(12, (1 + t.pick(64)).to_u32())
+                    packet.put_u32_be(16, t.pick(64).to_u32())
+                    packet.put_u32_be(20, t.pick(8193).to_u32())
+                    packet.put_u32_be(24, t.pick(8193).to_u32())
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+test "fuzz: hostile datagrams never trap the engine" (seed: u64, mut t: std.Tape) {
+    let e = Engine.new(Config { peer_count: 2, maximum_packet_size: 8192, maximum_waiting_data: 8192 })?
+    let remote = fixture_addr(9000)
+    let _ = fixture_connect(mut e, 0, remote, 2, seed.to_u32())
+    let tx = TxQueue.new()
+    let packet = std.bytes.Bytes.with_capacity(1400)
+    let structured_first = t.bool()
+    let count = 1 + t.pick(20)
+    for i in 0..count {
+        packet.clear()
+        if (i % 2 == 0) == structured_first {
+            draw_command_datagram(mut t, mut packet)
+        } else {
+            let raw = t.bytes(1400)
+            packet.push_bytes(raw)
+        }
+        let now = 1000 + i.to_u32()
+        e.receive(now, remote, packet.view_of())
+        for peer in e.peers {
+            assert peer.total_waiting_data <= e.maximum_waiting_data + e.maximum_packet_size
+        }
+        tx.clear()
+        e.tick(now, mut tx)
+        while e.poll_event().is_some() {}
+    }
+}
+
+priv fn assert_bandwidth_ack(net: TestNet, from: u64, to: u64) {
+    let sequence: Option<u16> = .None
+    let sent_times: Vec<u16> = []
+    let confirmed = false
+    for record in net.log {
+        let .Ok(d) = try blenet.wire.read_header(record.bytes, false) else { assert false }
+        let body = record.bytes[d.body_offset..]
+        let cursor = blenet.wire.CommandCursor.new()
+        while cursor.next(body) is .Some(cmd) {
+            if cmd.header.channel_id != blenet.wire.SYSTEM_CHANNEL { continue }
+            if record.from == from && record.to == to && cmd.body is .BandwidthLimit { .. } {
+                assert cmd.header.acknowledge
+                if sequence is .Some(seq) { assert seq == cmd.header.reliable_sequence_number }
+                sequence = .Some(cmd.header.reliable_sequence_number)
+                let .Some(time) = d.header.sent_time else { assert false }
+                sent_times.push(time)
+            }
+            if record.from == to && record.to == from &&
+               cmd.body is .Acknowledge { received_reliable_sequence_number, received_sent_time } &&
+               sequence == .Some(received_reliable_sequence_number) {
+                assert sent_times.contains(received_sent_time)
+                confirmed = true
+            }
+        }
+    }
+    assert confirmed
+    let .Some(seq) = sequence else { assert false }
+    let e = net.nodes[from].engine
+    assert find_sent_reliable_command(e, e.peers[0].sent_reliable_commands, seq, 0xFF) == NIL
+    assert find_sent_reliable_command(e, e.peers[0].outgoing_commands, seq, 0xFF) == NIL
+}
+
+test "both peers acknowledge BANDWIDTH_LIMIT and stay connected through 10000 ms" (seed: u64) {
+    let faults = Faults { drop_per_mille: 50, duplicate_per_mille: 50, jitter_ms: 10 }
+    let net = testnet_new(seed, 1000, faults)
+    let server = testnet_add(mut net, Config { peer_count: 1, instance_tag: 1 })
+    let client = testnet_add(mut net, Config { peer_count: 1, instance_tag: 2 })
+    let id = testnet_connect(mut net, client, server, 2, 42)
+    testnet_run_until(mut net, 2000)
+    let .Connected { peer, data: 42, .. } = net.nodes[server].events[0] else { assert false }
+    net.nodes[server].events.clear()
+    let bytes = fragment_pattern(80000)
+    net.nodes[client].engine.send(id, 1, bytes, .Reliable)?
+    testnet_run_until(mut net, 10000)
+    assert_bandwidth_ack(net, server, client)
+    assert_bandwidth_ack(net, client, server)
+    assert net.nodes[server].events.len() == 1 && net.nodes[client].events.len() == 1
+    let .Received { channel: 1, bytes: got, delivery: .Reliable, .. } = net.nodes[server].events[0] else {
+        assert false
+    }
+    assert got == bytes
+    assert net.nodes[client].engine.queued_bytes == 0 && net.nodes[server].engine.peers[0].total_waiting_data == 0
+    assert net.nodes[server].engine.peer_info(peer)?.state == .Connected
+    assert net.nodes[client].engine.peer_info(id)?.state == .Connected
+}
+
+priv fn scenario_faults() -> Faults {
+    Faults { drop_per_mille: 50, duplicate_per_mille: 50, jitter_ms: 20 }
+}
+
+priv fn scenario_log(seed: u64) -> Vec<WireRecord> fails { Error } {
+    let net = testnet_new(seed, 1000, scenario_faults())
+    let server = testnet_add(mut net, Config { peer_count: 1, instance_tag: 1 })
+    let client = testnet_add(mut net, Config { peer_count: 1, instance_tag: 2 })
+    let id = testnet_connect(mut net, client, server, 2, 42)
+    testnet_run_until(mut net, 3000)
+    assert net.nodes[server].events[0] is .Connected { data: 42, .. }
+    net.nodes[client].engine.send(id, 0, [1], .Reliable)?
+    net.nodes[client].engine.send(id, 0, [2], .Unreliable { unreliable_fragments: false })?
+    net.nodes[client].engine.send(id, 0, [3], .Unsequenced { unreliable_fragments: false })?
+    let bytes = fragment_pattern(80000)
+    net.nodes[client].engine.send(id, 1, bytes, .Reliable)?
+    testnet_run_until(mut net, 8000)
+    assert count_received(net, server, [1]) == 1 && count_received(net, server, bytes) == 1
+    net.nodes[client].engine.disconnect(net.now, id, 33, mut net.nodes[client].tx)?
+    testnet_run_until(mut net, 10000)
+    let last = net.nodes[server].events.len() - 1
+    assert net.nodes[server].events[last] is .Disconnected { data: 33, reason: .Remote, .. }
+    assert net.nodes[client].events[1] is .Disconnected { reason: .Local, .. }
+    net.log
+}
+
+test "the same seed gives the same wire log" {
+    let a = scenario_log(7)?
+    let b = scenario_log(7)?
+    assert !a.is_empty() && a == b
+}
+
+test "reliable data arrives once and in order under loss" (seed: u64) {
+    let (net, id) = connected_pair(seed, scenario_faults())
+    let unreliable_delivery = Delivery.Unreliable { unreliable_fragments: false }
+    for i in 0..200 {
+        for ch in 0..2 {
+            net.nodes[CLIENT].engine.send(id, ch.to_u8(), [ch.to_u8(), i.to_u8()], .Reliable)?
+            net.nodes[CLIENT].engine.send(id, ch.to_u8(), [ch.to_u8(), i.to_u8()], unreliable_delivery)?
+        }
+        if i % 8 == 7 { testnet_run_until(mut net, net.now + 5) }
+    }
+    testnet_run_until(mut net, 10000)
+    let next = [0u64, 0u64]
+    let seen = Vec.filled(400, false)
+    let unreliable_count: u64 = 0
+    for event in net.nodes[SERVER].events {
+        let .Received { channel, bytes, delivery, .. } = event else { assert false }
+        assert bytes.len() == 2 && bytes[0] == channel && channel < 2 && bytes[1] < 200
+        let ch = channel.to_u64()
+        let number = bytes[1].to_u64()
+        if delivery == .Reliable {
+            assert number == next[ch]
+            next[ch] += 1
+        } else {
+            let key = ch * 200 + number
+            assert delivery == unreliable_delivery && !seen[key]
+            seen[key] = true
+            unreliable_count += 1
+        }
+    }
+    assert next[0] == 200 && next[1] == 200 && unreliable_count > 0
+    assert net.nodes[CLIENT].events.is_empty() && net.nodes[CLIENT].engine.queued_bytes == 0
+    assert net.nodes[CLIENT].engine.peer_info(id)?.state == .Connected
+    assert net.nodes[SERVER].engine.stats().connected_peers == 1
+}

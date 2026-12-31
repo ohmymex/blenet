@@ -1,4 +1,4 @@
-# Codec tests
+# Testing blenet
 
 Run from the package root with Blood 0.0.28. The default runner uses the VM for tape tests and native code for tests that read fixtures.
 
@@ -7,6 +7,27 @@ blood check
 blood lint
 blood test
 ```
+
+## Engine
+
+```sh
+blood test src/engine
+blood test --engine vm --skip-tag fs src/engine
+blood test --engine native --tag fs,native
+blood test --engine vm --skip-tag fs,native
+```
+
+The last two commands split the full package by runner. Tests tagged `fs` read fixtures, including the 21 recorded C sessions. The `native` tag selects the 300-trial range coder property, which exceeds the VM byte cap.
+
+[TestNet](../src/engine/net_tests.blood) runs engines on a virtual clock. It advances to the next packet arrival or engine deadline. Its wire log records the time, direction and bytes of each send before the link applies loss, duplication and jitter.
+
+[Fourteen regression tests](../src/engine/regression_tests.blood) cover tokio-enet 0.2.1 and 0.3.0 behavior. The [scenario tests](../src/engine/scenario_tests.blood) compare two wire logs for seed 7 and check ordered delivery of 200 reliable packets per channel for seeds 0-7. A separate run for each seed sends 80000 bytes, matches BANDWIDTH_LIMIT acknowledgements in both directions by sequence and sent time, and checks that both peers remain connected at 10000 ms.
+
+```sh
+blood test --engine vm --fuzz 20000 -k 'fuzz: hostile' src/engine/scenario_tests.blood
+```
+
+On 2026-12-31 the engine target passed 20000 cases on macOS arm64 with Blood 0.0.28. The filter keeps the other seeded scenarios out of the fuzz run. Each case alternates raw bytes with a peer 0 header and a command numbered 1-12 for up to 20 datagrams of 0-1400 bytes. After each receive, the test checks the waiting data bound, ticks the engine and drains events. ENet checks the waiting limit before reserving a packet, so the bound includes one extra maximum-size packet.
 
 ## Wire format and CRC32
 
