@@ -1,0 +1,170 @@
+namespace blenet.wire
+
+priv fn round_trip_one(cmd: Command, payload: [u8]) -> Command {
+    let out = std.bytes.Bytes.new()
+    write_command(mut out, cmd, payload)
+    let c = CommandCursor.new()
+    let got = c.next(out)
+    assert got is .Some(_)
+    assert c.next(out).is_none()
+    assert c.stop_reason() is .End
+    let .Some(d) = got else { return cmd }
+    assert d.header == cmd.header
+    d
+}
+
+test "all 12 command variants round trip" {
+    let ack = Command {
+        header: CommandHeader { command: 1, acknowledge: false, unsequenced: false, channel_id: 0xFF, reliable_sequence_number: 9 },
+        body: .Acknowledge { received_reliable_sequence_number: 7, received_sent_time: 0x4321 },
+    }
+    assert round_trip_one(ack, []).body == ack.body
+
+    let conn_fields = Connect {
+        outgoing_peer_id: 12,
+        incoming_session_id: 1,
+        outgoing_session_id: 2,
+        mtu: 1392,
+        window_size: 65536,
+        channel_count: 2,
+        incoming_bandwidth: 1000,
+        outgoing_bandwidth: 2000,
+        packet_throttle_interval: 5000,
+        packet_throttle_acceleration: 2,
+        packet_throttle_deceleration: 3,
+        connect_id: 0x11223344,
+        data: 0x55667788,
+    }
+    let conn = Command {
+        header: CommandHeader { command: 2, acknowledge: true, unsequenced: false, channel_id: 0xFF, reliable_sequence_number: 1 },
+        body: .Connect(conn_fields),
+    }
+    let conn_buf = std.bytes.Bytes.new()
+    write_command(mut conn_buf, conn, [])
+    assert conn_buf.len() == 48
+    // connectID is stored little-endian at command offset 40.
+    assert conn_buf.view_range(40, 44) == [0x44, 0x33, 0x22, 0x11]
+    assert round_trip_one(conn, []).body == conn.body
+
+    let verify_cmd = Command {
+        header: CommandHeader { command: 3, acknowledge: true, unsequenced: false, channel_id: 0xFF, reliable_sequence_number: 1 },
+        body: .VerifyConnect(conn_fields),
+    }
+    let verify_buf = std.bytes.Bytes.new()
+    write_command(mut verify_buf, verify_cmd, [])
+    assert verify_buf.len() == 44
+    assert verify_buf.view_range(40, 44) == [0x44, 0x33, 0x22, 0x11]
+    let verify_dec = round_trip_one(verify_cmd, [])
+    assert verify_dec.body is .VerifyConnect(vf) && vf.connect_id == 0x11223344 && vf.data == 0
+
+    let disc = Command {
+        header: CommandHeader { command: 4, acknowledge: true, unsequenced: false, channel_id: 0xFF, reliable_sequence_number: 3 },
+        body: .Disconnect { data: 0x42 },
+    }
+    assert round_trip_one(disc, []).body == disc.body
+
+    let ping = Command {
+        header: CommandHeader { command: 5, acknowledge: true, unsequenced: false, channel_id: 0xFF, reliable_sequence_number: 4 },
+        body: .Ping,
+    }
+    assert round_trip_one(ping, []).body == ping.body
+
+    let rel_payload: [u8; 5] = [1, 2, 3, 4, 5]
+    let rel = Command {
+        header: CommandHeader { command: 6, acknowledge: true, unsequenced: false, channel_id: 0, reliable_sequence_number: 10 },
+        body: .SendReliable { payload: Span { offset: 6, len: 5 } },
+    }
+    let rel_dec = round_trip_one(rel, rel_payload)
+    assert rel_dec.body == rel.body
+
+    let unrel_payload: [u8; 3] = [9, 8, 7]
+    let unrel = Command {
+        header: CommandHeader { command: 7, acknowledge: false, unsequenced: false, channel_id: 1, reliable_sequence_number: 10 },
+        body: .SendUnreliable { unreliable_sequence_number: 4, payload: Span { offset: 8, len: 3 } },
+    }
+    assert round_trip_one(unrel, unrel_payload).body == unrel.body
+
+    let frag_payload: [u8; 4] = [0xAA, 0xBB, 0xCC, 0xDD]
+    let frag_fields = Fragment {
+        start_sequence_number: 1,
+        fragment_count: 4,
+        fragment_number: 2,
+        total_length: 5000,
+        fragment_offset: 2720,
+        payload: Span { offset: 24, len: 4 },
+    }
+    let frag = Command {
+        header: CommandHeader { command: 8, acknowledge: true, unsequenced: false, channel_id: 0, reliable_sequence_number: 3 },
+        body: .SendFragment(frag_fields),
+    }
+    assert round_trip_one(frag, frag_payload).body == frag.body
+
+    let unseq_payload: [u8; 2] = [0xFE, 0xED]
+    let unseq = Command {
+        header: CommandHeader { command: 9, acknowledge: false, unsequenced: true, channel_id: 1, reliable_sequence_number: 0 },
+        body: .SendUnsequenced { unsequenced_group: 17, payload: Span { offset: 8, len: 2 } },
+    }
+    assert round_trip_one(unseq, unseq_payload).body == unseq.body
+
+    let bw = Command {
+        header: CommandHeader { command: 10, acknowledge: true, unsequenced: false, channel_id: 0xFF, reliable_sequence_number: 5 },
+        body: .BandwidthLimit { incoming_bandwidth: 12345, outgoing_bandwidth: 67890 },
+    }
+    assert round_trip_one(bw, []).body == bw.body
+
+    let thr = Command {
+        header: CommandHeader { command: 11, acknowledge: true, unsequenced: false, channel_id: 0xFF, reliable_sequence_number: 6 },
+        body: .ThrottleConfigure { interval: 5000, acceleration: 2, deceleration: 4 },
+    }
+    assert round_trip_one(thr, []).body == thr.body
+
+    let ufrag = Command {
+        header: CommandHeader { command: 12, acknowledge: false, unsequenced: false, channel_id: 1, reliable_sequence_number: 0 },
+        body: .SendUnreliableFragment(frag_fields),
+    }
+    assert round_trip_one(ufrag, frag_payload).body == ufrag.body
+}
+
+test "cursor stops with UnknownCommand after earlier valid command" {
+    let body: [u8; 8] = [0x85, 0xFF, 0x00, 0x01, 0x0D, 0x00, 0x00, 0x00]
+    let c = CommandCursor.new()
+    let first = c.next(body)
+    assert first is .Some(cmd) && cmd.body is .Ping
+    assert c.next(body).is_none()
+    assert c.stop_reason() is .UnknownCommand
+}
+
+test "cursor rejects command number 0 as UnknownCommand" {
+    let body: [u8; 4] = [0x00, 0x00, 0x00, 0x00]
+    let c = CommandCursor.new()
+    assert c.next(body).is_none()
+    assert c.stop_reason() is .UnknownCommand
+}
+
+test "cursor stops with PayloadOverrun after earlier valid command" {
+    // PING (4B), then SEND_RELIABLE claiming dataLength=100 with only 10 bytes present.
+    let body: [u8; 20] = [
+        0x85, 0xFF, 0x00, 0x01,
+        0x86, 0x00, 0x00, 0x02, 0x00, 0x64,
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10,
+    ]
+    let c = CommandCursor.new()
+    let first = c.next(body)
+    assert first is .Some(cmd) && cmd.body is .Ping
+    assert c.next(body).is_none()
+    assert c.stop_reason() is .PayloadOverrun
+}
+
+test "cursor stops with Truncated on 3-byte trailing body" {
+    let body: [u8; 3] = [0x85, 0xFF, 0x00]
+    let c = CommandCursor.new()
+    assert c.next(body).is_none()
+    assert c.stop_reason() is .Truncated
+}
+
+test "cursor stops with Truncated when fixed command header is cut short" {
+    let body: [u8; 6] = [0x01, 0xFF, 0x00, 0x01, 0x00, 0x01]
+    let c = CommandCursor.new()
+    assert c.next(body).is_none()
+    assert c.stop_reason() is .Truncated
+}

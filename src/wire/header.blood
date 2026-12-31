@@ -1,0 +1,63 @@
+namespace blenet.wire
+
+/// Port of ENetProtocolHeader (protocol.h).
+@derive(Copy, Eq, Show)
+pub struct Header {
+    pub peer_id: u16
+    pub session: u8
+    pub compressed: bool
+    pub sent_time: Option<u16>
+}
+
+/// Result of parsing a datagram header and optional checksum slot.
+@derive(Copy, Eq, Show)
+pub struct DecodedHeader {
+    pub header: Header
+    pub checksum: Option<u32>
+    pub body_offset: u64
+}
+
+/// Port of header parsing in enet_protocol_handle_incoming_commands (protocol.c).
+pub fn read_header(datagram: [u8], has_checksum: bool) -> DecodedHeader fails { std.Malformed } {
+    let r = std.bytes.Reader.new(datagram)
+    let .Some(raw) = r.u16_be() else { fail std.Malformed { at: 0 } }
+    let session = ((raw & HEADER_SESSION_MASK) >> HEADER_SESSION_SHIFT).to_u8()
+    let compressed = (raw & HEADER_FLAG_COMPRESSED) != 0
+    let peer_id = raw & (0xFFFFu16 ^ (HEADER_FLAG_COMPRESSED | HEADER_FLAG_SENT_TIME | HEADER_SESSION_MASK))
+    let sent_time: Option<u16> = if (raw & HEADER_FLAG_SENT_TIME) != 0 {
+        let .Some(ts) = r.u16_be() else { fail std.Malformed { at: 2 } }
+        .Some(ts)
+    } else {
+        .None
+    }
+    let checksum: Option<u32> = if has_checksum {
+        let at = r.pos()
+        let .Some(crc) = r.u32_be() else { fail std.Malformed { at } }
+        .Some(crc)
+    } else {
+        .None
+    }
+    DecodedHeader {
+        header: Header { peer_id, session, compressed, sent_time },
+        checksum,
+        body_offset: r.pos(),
+    }
+}
+
+/// Encodes ENetProtocolHeader; the caller inserts any checksum slot after it.
+pub fn write_header(mut out: std.bytes.Bytes, header: Header) {
+    let raw = (header.peer_id & MAXIMUM_PEER_ID) | ((header.session.to_u16() & 0x0003u16) << HEADER_SESSION_SHIFT)
+    if header.compressed {
+        raw |= HEADER_FLAG_COMPRESSED
+    }
+    match header.sent_time {
+        .Some(ts) => {
+            raw |= HEADER_FLAG_SENT_TIME
+            out.push_u16_be(raw)
+            out.push_u16_be(ts)
+        },
+        .None => {
+            out.push_u16_be(raw)
+        },
+    }
+}

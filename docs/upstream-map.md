@@ -4,3 +4,11 @@ blenet follows `lsalzman/enet` commit `5aa1b68` (2026-12-21, version 1.3.18 plus
 
 | C function or struct | C file | Blood item | Blood file |
 |---|---|---|---|
+| `enet_protocol_command_size` | `protocol.c` | `blenet.wire.command_size` | `src/wire/constants.blood` |
+| `ENetProtocolHeader` | `include/enet/protocol.h` | `blenet.wire.Header` | `src/wire/header.blood` |
+| `ENetProtocolCommandHeader` | `include/enet/protocol.h` | `blenet.wire.CommandHeader` | `src/wire/command.blood` |
+| `ENetProtocolConnect`, `ENetProtocolVerifyConnect` | `include/enet/protocol.h` | `blenet.wire.Connect` | `src/wire/command.blood` |
+| `ENetProtocolSendFragment` | `include/enet/protocol.h` | `blenet.wire.Fragment` | `src/wire/command.blood` |
+| `ENetProtocol` (12 commands) | `include/enet/protocol.h` | `blenet.wire.Body` | `src/wire/command.blood` |
+| `enet_protocol_handle_incoming_commands` (header parse) | `protocol.c` | `blenet.wire.read_header` | `src/wire/header.blood` |
+| `enet_protocol_handle_incoming_commands` (command parse loop) | `protocol.c` | `blenet.wire.CommandCursor.next` | `src/wire/command.blood` |

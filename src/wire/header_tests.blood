@@ -1,0 +1,47 @@
+namespace blenet.wire
+
+test "command sizes match upstream commandSizes" {
+    let want: Vec<u64> = [0, 8, 48, 44, 8, 4, 6, 8, 24, 8, 12, 16, 24]
+    for i in 0..13 {
+        assert command_size(i.to_u8()) == want[i]
+    }
+    assert command_size(13) == 0
+    assert command_size(15) == 0
+}
+
+test "connect header packs unassigned peer id with sent time" {
+    let out = std.bytes.Bytes.new()
+    write_header(mut out, Header { peer_id: 0x0FFF, session: 0, compressed: false, sent_time: .Some(0x1234) })
+    assert out.into_vec() == [0x8F, 0xFF, 0x12, 0x34]
+}
+
+test "session and compressed bits round trip" {
+    let d = read_header([0x60, 0x05, 0xAA], false)?
+    assert d.header.peer_id == 5
+    assert d.header.session == 2
+    assert d.header.compressed
+    assert d.header.sent_time.is_none()
+    assert d.body_offset == 2
+}
+
+test "checksum slot follows the sent time" {
+    let d = read_header([0x80, 0x00, 0x00, 0x10, 0xCB, 0xF4, 0x39, 0x26], true)?
+    assert d.checksum == .Some(0xCBF43926)
+    assert d.body_offset == 8
+}
+
+test "checksum slot without sent time starts at offset 2" {
+    let d = read_header([0x00, 0x07, 0xDE, 0xAD, 0xBE, 0xEF, 0x05], true)?
+    assert d.header.peer_id == 7
+    assert d.header.sent_time.is_none()
+    assert d.checksum == .Some(0xDEADBEEF)
+    assert d.body_offset == 6
+}
+
+test "short datagrams are malformed" {
+    assert (try read_header([], false)).is_err()
+    assert (try read_header([0x80], false)).is_err()
+    assert (try read_header([0x80, 0x00, 0x01], false)).is_err()
+    assert (try read_header([0x00, 0x00, 0x01, 0x02, 0x03], true)).is_err()
+    assert (try read_header([0x80, 0x00, 0x00, 0x10, 0x01, 0x02, 0x03], true)).is_err()
+}

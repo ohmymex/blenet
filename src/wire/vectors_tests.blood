@@ -1,0 +1,98 @@
+namespace blenet.wire
+
+priv fn load_vector_hexes(path: str) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text(path)?
+    let out: Vec<Vec<u8>> = []
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.len() == 0 || trimmed.starts_with("#") { continue }
+        let fields = trimmed.split(" ")
+        if fields.len() < 6 { fail std.Malformed { at: 0 } }
+        let raw = std.bytes.Bytes.new()
+        let _ = raw.push_hex_decoded(fields[5])?
+        out.push(std.bytes.Bytes.into_vec(move raw))
+    }
+    out
+}
+
+priv fn payload_span(body: Body) -> Option<Span> {
+    match body {
+        .SendReliable { payload } => .Some(payload),
+        .SendUnreliable { payload, .. } => .Some(payload),
+        .SendFragment(frag) => .Some(frag.payload),
+        .SendUnsequenced { payload, .. } => .Some(payload),
+        .SendUnreliableFragment(frag) => .Some(frag.payload),
+        _ => .None,
+    }
+}
+
+priv fn check_round_trip_mode(mode: str, has_checksum: bool) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let scenarios: Vec<str> = [
+        "handshake",
+        "reliable_small",
+        "reliable_frag_5000",
+        "unreliable",
+        "unsequenced",
+        "ping",
+        "disconnect",
+    ]
+    let total: u64 = 0
+    for sc in scenarios {
+        let path = "testdata/enet-1.3.18/$mode/$sc.txt"
+        let datagrams = load_vector_hexes(path)?
+        assert datagrams.len() > 0
+        for dg in datagrams {
+            let dh = read_header(dg, has_checksum)?
+            let body = dg.view_of()[dh.body_offset..]
+            let out = std.bytes.Bytes.with_capacity(dg.len())
+            write_header(mut out, dh.header)
+            if dh.checksum is .Some(crc) {
+                out.push_u32_be(crc)
+            }
+            let c = CommandCursor.new()
+            while c.next(body) is .Some(cmd) {
+                let payload = match payload_span(cmd.body) {
+                    .Some(sp) => body[sp.offset..sp.offset + sp.len],
+                    .None => [],
+                }
+                write_command(mut out, cmd, payload)
+            }
+            assert c.stop_reason() is .End
+            assert out.len() == dg.len()
+            assert out.view_of() == dg.view_of()
+            total += 1
+        }
+    }
+    total
+}
+
+test "golden vectors plain mode round trip byte for byte" {
+    provide { std.sys.SystemFs } {
+        let count = check_round_trip_mode("plain", false)?
+        assert count == 50
+    }
+}
+
+test "golden vectors crc mode round trip byte for byte" {
+    provide { std.sys.SystemFs } {
+        let count = check_round_trip_mode("crc", true)?
+        assert count == 50
+    }
+}
+
+test "crc datagrams decoded with has_checksum false do not trap" {
+    provide { std.sys.SystemFs } {
+        let datagrams = load_vector_hexes("testdata/enet-1.3.18/crc/handshake.txt")?
+        assert datagrams.len() > 0
+        for dg in datagrams {
+            let dh = read_header(dg, false)?
+            let body = dg.view_of()[dh.body_offset..]
+            let c = CommandCursor.new()
+            let steps: u64 = 0
+            while c.next(body) is .Some(_) {
+                steps += 1
+            }
+            assert steps <= body.len() / 4
+        }
+    }
+}

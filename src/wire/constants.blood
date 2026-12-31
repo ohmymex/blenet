@@ -1,0 +1,74 @@
+namespace blenet.wire
+
+/// Minimum MTU negotiated by ENet (protocol.h).
+pub const MINIMUM_MTU: u32 = 576
+/// Maximum MTU negotiated by ENet (protocol.h).
+pub const MAXIMUM_MTU: u32 = 4096
+/// Maximum number of commands ENet packs into one datagram (protocol.h).
+pub const MAXIMUM_PACKET_COMMANDS: u32 = 32
+/// Minimum peer window size in bytes (protocol.h).
+pub const MINIMUM_WINDOW_SIZE: u32 = 4096
+/// Maximum peer window size in bytes (protocol.h).
+pub const MAXIMUM_WINDOW_SIZE: u32 = 65536
+/// Minimum channel count allowed per connection (protocol.h).
+pub const MINIMUM_CHANNEL_COUNT: u32 = 1
+/// Maximum channel count allowed per connection (protocol.h).
+pub const MAXIMUM_CHANNEL_COUNT: u32 = 255
+/// Maximum peer ID encoded in the 12-bit header field (protocol.h).
+pub const MAXIMUM_PEER_ID: u16 = 0x0FFF
+/// Maximum fragment count accepted for one fragmented packet (protocol.h).
+pub const MAXIMUM_FRAGMENT_COUNT: u32 = 1048576
+
+/// Header bit indicating a compressed command body (protocol.h).
+pub const HEADER_FLAG_COMPRESSED: u16 = 0x4000
+/// Header bit indicating the 16-bit sentTime field follows (protocol.h).
+pub const HEADER_FLAG_SENT_TIME: u16 = 0x8000
+/// Bit mask for the 2-bit session ID in the header word (protocol.h).
+pub const HEADER_SESSION_MASK: u16 = 0x3000
+/// Shift for the 2-bit session ID in the header word (protocol.h).
+pub const HEADER_SESSION_SHIFT: u16 = 12
+
+/// Command flag requesting acknowledgement from the peer (protocol.h).
+pub const COMMAND_FLAG_ACKNOWLEDGE: u8 = 0x80
+/// Command flag marking unsequenced delivery (protocol.h).
+pub const COMMAND_FLAG_UNSEQUENCED: u8 = 0x40
+/// Bit mask extracting the 4-bit command number (protocol.h).
+pub const COMMAND_MASK: u8 = 0x0F
+/// Channel ID used for protocol control commands (protocol.h).
+pub const SYSTEM_CHANNEL: u8 = 0xFF
+
+/// Command number for ACKNOWLEDGE (protocol.h).
+pub const COMMAND_ACKNOWLEDGE: u8 = 1
+/// Command number for CONNECT (protocol.h).
+pub const COMMAND_CONNECT: u8 = 2
+/// Command number for VERIFY_CONNECT (protocol.h).
+pub const COMMAND_VERIFY_CONNECT: u8 = 3
+/// Command number for DISCONNECT (protocol.h).
+pub const COMMAND_DISCONNECT: u8 = 4
+/// Command number for PING (protocol.h).
+pub const COMMAND_PING: u8 = 5
+/// Command number for SEND_RELIABLE (protocol.h).
+pub const COMMAND_SEND_RELIABLE: u8 = 6
+/// Command number for SEND_UNRELIABLE (protocol.h).
+pub const COMMAND_SEND_UNRELIABLE: u8 = 7
+/// Command number for SEND_FRAGMENT (protocol.h).
+pub const COMMAND_SEND_FRAGMENT: u8 = 8
+/// Command number for SEND_UNSEQUENCED (protocol.h).
+pub const COMMAND_SEND_UNSEQUENCED: u8 = 9
+/// Command number for BANDWIDTH_LIMIT (protocol.h).
+pub const COMMAND_BANDWIDTH_LIMIT: u8 = 10
+/// Command number for THROTTLE_CONFIGURE (protocol.h).
+pub const COMMAND_THROTTLE_CONFIGURE: u8 = 11
+/// Command number for SEND_UNRELIABLE_FRAGMENT (protocol.h).
+pub const COMMAND_SEND_UNRELIABLE_FRAGMENT: u8 = 12
+
+/// Fixed wire size table matching commandSizes in protocol.c.
+const COMMAND_SIZES: [u64; 13] = [0, 8, 48, 44, 8, 4, 6, 8, 24, 8, 12, 16, 24]
+
+/// Port of enet_protocol_command_size (protocol.c).
+/// Returns 0 for command 0 and for values >= 13 (after callers decide rejection).
+pub fn command_size(command: u8) -> u64 {
+    let idx = command.to_u64()
+    if idx >= 13 { return 0 }
+    COMMAND_SIZES[idx]
+}
