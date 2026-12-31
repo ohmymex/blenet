@@ -81,3 +81,19 @@ jobs:
         run: sh tools/interop/build.sh "$RUNNER_TEMP/enet"
       - name: Loopback smoke test against upstream ENet
         run: sh tools/interop/smoke.sh "$RUNNER_TEMP/enet/bin"
+
+  interop-harness-windows:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: windows-2025
+    continue-on-error: true
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+      - name: Check clang
+        run: clang --version
+      - name: Build upstream ENet and the reference peer
+        run: sh tools/interop/build.sh "$RUNNER_TEMP/enet"
+      - name: Loopback smoke test against upstream ENet
+        run: sh tools/interop/smoke.sh "$RUNNER_TEMP/enet/bin"
