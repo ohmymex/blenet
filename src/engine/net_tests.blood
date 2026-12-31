@@ -1,0 +1,204 @@
+namespace blenet
+
+@derive(Copy)
+priv struct Faults {
+    drop_per_mille: u32 = 0
+    duplicate_per_mille: u32 = 0
+    delay_ms: u32 = 1
+    jitter_ms: u32 = 0
+}
+
+@derive(Copy)
+priv struct Rng {
+    state: u64
+}
+
+priv fn rng_next(mut r: Rng) -> u64 {
+    r.state = r.state.wrapping_add(std.rand.SPLITMIX_GAMMA)
+    std.rand.splitmix_mix(r.state)
+}
+
+priv struct InFlight {
+    deliver_at: u32
+    order: u64
+    from: u64
+    to: u64
+    bytes: Vec<u8>
+}
+
+// BinaryHeap pops its greatest element. Earlier arrivals win, then earlier pushes.
+impl std.Ord for InFlight {
+    fn cmp(a: InFlight, b: InFlight) -> Ordering {
+        if a.deliver_at == b.deliver_at { return std.Ord.cmp(b.order, a.order) }
+        if time_less(a.deliver_at, b.deliver_at) { .Greater } else { .Less }
+    }
+
+    fn unordered(v: InFlight) -> bool { false }
+}
+
+priv struct FaultLink {
+    rng: Rng
+    faults: Faults
+    pending: std.BinaryHeap<InFlight>
+    drop_next: Map<(u64, u64), u64>
+    order: u64 = 0
+}
+
+priv fn fault_link_new(seed: u64, faults: Faults) -> FaultLink {
+    FaultLink {
+        rng: Rng { state: seed },
+        faults,
+        pending: std.BinaryHeap.new<InFlight>(),
+        drop_next: Map.new(),
+    }
+}
+
+priv fn fault_link_drop_next(mut l: FaultLink, from: u64, to: u64, count: u64) {
+    l.drop_next.insert((from, to), count)
+}
+
+priv fn fault_link_push(mut l: FaultLink, now_ms: u32, from: u64, to: u64, bytes: [u8]) {
+    let route = (from, to)
+    if l.drop_next.remove(route) is .Some(left) && left > 0 {
+        if left > 1 { l.drop_next.insert(route, left - 1) }
+        return
+    }
+    let f = l.faults
+    // ENet can only order timestamps strictly less than a day apart.
+    assert f.delay_ms.to_u64() + f.jitter_ms.to_u64() < TIME_OVERFLOW.to_u64()
+    if rng_next(mut l.rng) % 1000 < f.drop_per_mille.to_u64() { return }
+    let duplicate = rng_next(mut l.rng) % 1000 < f.duplicate_per_mille.to_u64()
+    let copies: u64 = if duplicate { 2 } else { 1 }
+    for _ in 0..copies {
+        let jitter = rng_next(mut l.rng) % (f.jitter_ms.to_u64() + 1)
+        let delay = f.delay_ms.to_u64() + jitter
+        l.pending.push(InFlight {
+            deliver_at: now_ms.wrapping_add(delay.to_u32()),
+            order: l.order,
+            from,
+            to,
+            bytes: bytes.to_vec(),
+        })
+        l.order += 1
+    }
+}
+
+priv fn fault_link_next_arrival(l: FaultLink) -> Option<u32> {
+    let .Some(first) = l.pending.peek_view() else { return .None }
+    .Some(first.deliver_at)
+}
+
+priv fn fault_link_pop_due(mut l: FaultLink, now_ms: u32) -> Option<InFlight> {
+    let due = fault_link_next_arrival(l)?
+    if time_less(now_ms, due) { return .None }
+    l.pending.pop()
+}
+
+test "fault link replays the same deliveries for a seed" {
+    let f = Faults { drop_per_mille: 300, duplicate_per_mille: 200, delay_ms: 5, jitter_ms: 20 }
+    let a = fault_link_new(7, f)
+    let b = fault_link_new(7, f)
+    for i in 0..200 {
+        fault_link_push(mut a, 1000, 0, 1, [i.to_u8()])
+        fault_link_push(mut b, 1000, 0, 1, [i.to_u8()])
+    }
+    let got_a = drain_all(mut a, 2000)
+    let got_b = drain_all(mut b, 2000)
+    assert got_a == got_b
+    assert got_a.len() > 100 && got_a.len() < 200
+}
+
+priv fn drain_all(mut l: FaultLink, until: u32) -> Vec<(u32, u8)> {
+    let arrivals: Vec<(u32, u8)> = []
+    while fault_link_pop_due(mut l, until) is .Some(packet) {
+        arrivals.push((packet.deliver_at, packet.bytes[0]))
+    }
+    arrivals
+}
+
+test "splitmix64 advances the seed before mixing" {
+    let r = Rng { state: 0 }
+    assert rng_next(mut r) == 0xE220A8397B1DCDAF
+    assert rng_next(mut r) == 0x6E789E6AA1B965F4
+}
+
+test "loss takes precedence over duplication" {
+    let l = fault_link_new(1, Faults { drop_per_mille: 1000, duplicate_per_mille: 1000 })
+    fault_link_push(mut l, 1000, 0, 1, [3])
+    assert fault_link_next_arrival(l).is_none()
+    assert fault_link_pop_due(mut l, 2000).is_none()
+}
+
+test "both copies arrive in push order and own their bytes" {
+    let l = fault_link_new(2, Faults { duplicate_per_mille: 1000 })
+    let bytes: Vec<u8> = [9]
+    fault_link_push(mut l, 1000, 0, 1, bytes)
+    bytes[0] = 4
+    fault_link_push(mut l, 1000, 0, 1, bytes)
+    assert drain_all(mut l, 1001) == [(1001, 9), (1001, 9), (1001, 4), (1001, 4)]
+    assert fault_link_next_arrival(l).is_none()
+}
+
+test "delivery waits for exactly the configured delay" {
+    let l = fault_link_new(1, Faults { delay_ms: 30 })
+    fault_link_push(mut l, 1000, 7, 2, [4, 5])
+    assert fault_link_next_arrival(l) == .Some(1030)
+    assert fault_link_pop_due(mut l, 1029).is_none()
+    assert fault_link_next_arrival(l) == .Some(1030)
+    assert fault_link_pop_due(mut l, 1030) is .Some(p) && p.from == 7 && p.to == 2 && p.bytes == [4, 5]
+    assert fault_link_next_arrival(l).is_none()
+}
+
+test "jitter reorders packets but preserves ties" {
+    let l = fault_link_new(3, Faults { jitter_ms: 20 })
+    for i in 0..32 { fault_link_push(mut l, 1000, 0, 1, [i.to_u8()]) }
+    let arrivals = drain_all(mut l, 1021)
+    assert arrivals.len() == 32
+    let reordered = false
+    for i in 1..arrivals.len() {
+        let prev = arrivals[i - 1]
+        let next = arrivals[i]
+        assert time_less_equal(prev.0, next.0)
+        if prev.0 == next.0 { assert prev.1 < next.1 }
+        if prev.1 > next.1 { reordered = true }
+    }
+    assert reordered
+}
+
+test "forced drops affect only the requested direction and count" {
+    let l = fault_link_new(3, Faults {})
+    fault_link_drop_next(mut l, 0, 1, 1)
+    fault_link_drop_next(mut l, 1, 2, 2)
+    fault_link_push(mut l, 1000, 1, 0, [1])
+    fault_link_push(mut l, 1000, 0, 1, [2])
+    fault_link_push(mut l, 1000, 1, 2, [3])
+    fault_link_push(mut l, 1000, 0, 1, [4])
+    fault_link_push(mut l, 1000, 1, 2, [5])
+    fault_link_push(mut l, 1000, 1, 2, [6])
+    assert drain_all(mut l, 1001) == [(1001, 1), (1001, 4), (1001, 6)]
+}
+
+test "arrivals keep their order across u32 wrap including time zero" {
+    let l = fault_link_new(5, Faults { delay_ms: 10 })
+    fault_link_push(mut l, 0xFFFFFFF4, 0, 1, [1])
+    fault_link_push(mut l, 0xFFFFFFF6, 0, 1, [2])
+    fault_link_push(mut l, 0xFFFFFFF8, 0, 1, [3])
+    assert fault_link_next_arrival(l) == .Some(0xFFFFFFFE)
+    assert fault_link_pop_due(mut l, 0xFFFFFFFD).is_none()
+    assert drain_all(mut l, 0xFFFFFFFF) == [(0xFFFFFFFE, 1)]
+    assert fault_link_next_arrival(l) == .Some(0)
+    assert drain_all(mut l, 0) == [(0, 2)]
+    assert fault_link_next_arrival(l) == .Some(2)
+    assert drain_all(mut l, 2) == [(2, 3)]
+}
+
+test "a forced drop consumes no random draws and takes priority over duplication" {
+    let f = Faults { duplicate_per_mille: 1000, jitter_ms: 20 }
+    let a = fault_link_new(3, f)
+    let b = fault_link_new(3, f)
+    fault_link_drop_next(mut a, 0, 1, 1)
+    fault_link_push(mut a, 1000, 0, 1, [0])
+    fault_link_push(mut a, 1000, 0, 1, [1])
+    fault_link_push(mut b, 1000, 0, 1, [1])
+    assert drain_all(mut a, 1021) == drain_all(mut b, 1021)
+}
