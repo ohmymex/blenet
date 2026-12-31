@@ -213,14 +213,19 @@ priv fn handle_incoming_buf(
         if e.config.compressor is .Off { return }
         let header_size = decoded.body_offset
         let limit = max_mtu - header_size
-        let inflated = std.mem.replace(mut e.rx_inflated, std.bytes.Bytes.new())
-        inflated.clear()
-        inflated.push_bytes(buf.view_range(0, header_size))
-        let orig = decompress_body(mut e, buf.view_range(header_size, buf.len()), limit, mut inflated)
-        if orig > 0 && orig <= limit && inflated.len() >= header_size + orig {
+        // Decompress into an empty body buffer so a custom hook that clears `out` cannot drop the header.
+        let raw_body = std.mem.replace(mut e.rx_body, std.bytes.Bytes.new())
+        raw_body.clear()
+        let orig = decompress_body(mut e, buf.view_range(header_size, buf.len()), limit, mut raw_body)
+        if orig > 0 && orig <= limit && raw_body.len() >= orig {
+            let inflated = std.mem.replace(mut e.rx_inflated, std.bytes.Bytes.new())
+            inflated.clear()
+            inflated.push_bytes(buf.view_range(0, header_size))
+            inflated.push_bytes(raw_body.view_range(0, orig))
             process_incoming_body(mut e, remote, mut inflated, header_size + orig, decoded, peer_slot, immediate)
+            e.rx_inflated = move inflated
         }
-        e.rx_inflated = move inflated
+        e.rx_body = move raw_body
         return
     }
 
@@ -246,11 +251,12 @@ priv fn handle_incoming_commands(
 /// Port of the intercept and dispatch path in enet_protocol_receive_incoming_commands (protocol.c).
 @overflow(wrap)
 pub fn Engine.receive(mut e: Engine, now_ms: u32, remote: std.sys.SocketAddr, datagram: [u8]) {
+    // Upstream skips empty datagrams and discards those larger than MAXIMUM_MTU (MSG_TRUNC)
+    // before updating stats or calling intercept.
+    if datagram.len() == 0 || datagram.len() > blenet.wire.MAXIMUM_MTU.to_u64() { return }
     e.service_time = now_ms
     e.total_received_data += datagram.len()
     e.total_received_packets += 1
-    // Upstream socket receive discards datagrams larger than MAXIMUM_MTU via MSG_TRUNC.
-    if datagram.len() > blenet.wire.MAXIMUM_MTU.to_u64() { return }
 
     let rx = std.mem.replace(mut e.rx, std.bytes.Bytes.new())
     rx.clear()
