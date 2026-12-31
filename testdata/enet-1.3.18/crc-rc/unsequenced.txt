@@ -1,0 +1,11 @@
+# enet-upstream=lsalzman/enet 1.3.18 (commit 5aa1b68)
+# scenario=unsequenced mode=crc-rc crc=1 rc=1
+# format: seq dir phase t_ms len hex | decode
+# nondeterministic: connectID, sentTime, session, t_ms (and checksum bytes covering them)
+0 C->S handshake 1.334 38 cfff5f595d11d716837b88b1fdf1df576b939eeefcbc0a3e8a642656d33a64168ebb64108385 | peer=0xfff flags=SC sess=0 sent=0x5f59 crc=0x5d11d716 raw_body=48 cmds=[CONNECT(ch=255,rseq=1,A,opid=0,mtu=1392,win=65536,chs=2,cid=0x1e36d644,data=0)]
+1 S->C handshake 3.987 33 c0005f5cc4aa7923847a89b0fdf41c0b3e1a08d9e7eabb69b4240e77e2225a34c9 | peer=0x000 flags=SC sess=0 sent=0x5f5c crc=0xc4aa7923 raw_body=44 cmds=[VERIFY_CONNECT(ch=255,rseq=1,A,opid=0,mtu=1392,win=65536,chs=2,cid=0x1e36d644)]
+2 C->S handshake 6.659 20 80005f5f3506089101ff000100015f5c85ff0002 | peer=0x000 flags=S sess=0 sent=0x5f5f crc=0x35060891 cmds=[ACK(ch=255,rseq=1,ack=1,sent=0x5f5c),PING(ch=255,rseq=2,A)]
+3 S->C handshake 9.155 14 0000e5f47c7201ff000200025f5f | peer=0x000 flags=- sess=0 crc=0xe5f47c72 cmds=[ACK(ch=255,rseq=2,ack=2,sent=0x5f5f)]
+4 C->S unsequenced 35.583 25 000063367fbe490100000001000b756e73657175656e636564 | peer=0x000 flags=- sess=0 crc=0x63367fbe cmds=[SEND_UNSEQUENCED(ch=1,rseq=0,U,grp=1,len=11)]
+5 S->C unsequenced 38.119 25 000063367fbe490100000001000b756e73657175656e636564 | peer=0x000 flags=- sess=0 crc=0x63367fbe cmds=[SEND_UNSEQUENCED(ch=1,rseq=0,U,grp=1,len=11)]
+# summary: datagrams=6 c2s=3 s2c=3 server_intercept=3 ok=1

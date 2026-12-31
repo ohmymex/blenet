@@ -1,0 +1,4 @@
+# input-len 13
+# output-len 0
+input 68656c6c6f2c20626c656e6574
+output

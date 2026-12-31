@@ -1,0 +1,4 @@
+# input-len 0
+# output-len 0
+input
+output
