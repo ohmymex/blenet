@@ -1,0 +1,346 @@
+namespace blenet
+
+priv const UNSEQUENCED_WINDOW_SIZE: u32 = 1024
+priv const FREE_UNSEQUENCED_WINDOWS: u32 = 32
+
+@derive(Copy, Eq, Show)
+priv enum Queued {
+    Command(u32)
+    Discarded
+    Failed
+}
+
+/// Port of enet_peer_dispatch_incoming_unreliable_commands (peer.c).
+@overflow(wrap)
+priv fn dispatch_incoming_unreliable_commands(mut e: Engine, slot: u64, channel: u8, queued: u32) {
+    let ch = channel.to_u64()
+    let unreliable_list = e.peers[slot].channels[ch].incoming_unreliable_commands
+    let dropped = list_begin(unreliable_list)
+    let start = dropped
+    let current = dropped
+    let incoming_rel = e.peers[slot].channels[ch].incoming_reliable_sequence_number
+
+    while current != NIL {
+        let i = current.to_u64()
+        let cmd_num = e.incoming[i].command.header.command
+        if cmd_num == blenet.wire.COMMAND_SEND_UNSEQUENCED {
+            current = list_next(e.incoming_links, unreliable_list, current)
+            continue
+        }
+
+        if e.incoming[i].reliable_sequence_number == incoming_rel {
+            if e.incoming[i].fragments_remaining == 0 {
+                e.peers[slot].channels[ch].incoming_unreliable_sequence_number =
+                    e.incoming[i].unreliable_sequence_number
+                current = list_next(e.incoming_links, unreliable_list, current)
+                continue
+            }
+
+            if start != current {
+                let last = list_prev(e.incoming_links, unreliable_list, current)
+                list_move_to_end(mut e.incoming_links, mut unreliable_list, start, last, mut e.peers[slot].dispatched_commands)
+                enqueue_dispatch(mut e, slot)
+                dropped = current
+            } else if dropped != current {
+                dropped = list_prev(e.incoming_links, unreliable_list, current)
+            }
+        } else {
+            let rel_seq = e.incoming[i].reliable_sequence_number
+            let reliable_window = rel_seq / RELIABLE_WINDOW_SIZE
+            let current_window = incoming_rel / RELIABLE_WINDOW_SIZE
+            if rel_seq < incoming_rel { reliable_window += RELIABLE_WINDOWS }
+            if reliable_window >= current_window &&
+               reliable_window < current_window + FREE_RELIABLE_WINDOWS - 1 {
+                break
+            }
+
+            dropped = list_next(e.incoming_links, unreliable_list, current)
+            if start != current {
+                let last = list_prev(e.incoming_links, unreliable_list, current)
+                list_move_to_end(mut e.incoming_links, mut unreliable_list, start, last, mut e.peers[slot].dispatched_commands)
+                enqueue_dispatch(mut e, slot)
+            }
+        }
+
+        current = list_next(e.incoming_links, unreliable_list, current)
+        start = current
+    }
+
+    if start != current {
+        let last = list_prev(e.incoming_links, unreliable_list, current)
+        list_move_to_end(mut e.incoming_links, mut unreliable_list, start, last, mut e.peers[slot].dispatched_commands)
+        enqueue_dispatch(mut e, slot)
+        dropped = current
+    }
+
+    e.peers[slot].channels[ch].incoming_unreliable_commands = unreliable_list
+    let first = list_begin(unreliable_list)
+    remove_incoming_commands(mut e, slot, .Unreliable(channel), first, dropped, queued)
+}
+
+/// Port of enet_peer_dispatch_incoming_reliable_commands (peer.c).
+@overflow(wrap)
+priv fn dispatch_incoming_reliable_commands(mut e: Engine, slot: u64, channel: u8, queued: u32) {
+    let ch = channel.to_u64()
+    let reliable_list = e.peers[slot].channels[ch].incoming_reliable_commands
+    let current = list_begin(reliable_list)
+    let incoming_rel = e.peers[slot].channels[ch].incoming_reliable_sequence_number
+
+    while current != NIL {
+        let i = current.to_u64()
+        let expected: u16 = incoming_rel + 1
+        if e.incoming[i].fragments_remaining > 0 ||
+           e.incoming[i].reliable_sequence_number != expected {
+            break
+        }
+        incoming_rel = e.incoming[i].reliable_sequence_number
+        if e.incoming[i].fragment_count > 0 {
+            incoming_rel += (e.incoming[i].fragment_count - 1).to_u16()
+        }
+        current = list_next(e.incoming_links, reliable_list, current)
+    }
+
+    if current == list_begin(reliable_list) { return }
+
+    e.peers[slot].channels[ch].incoming_reliable_sequence_number = incoming_rel
+    e.peers[slot].channels[ch].incoming_unreliable_sequence_number = 0
+    let first = list_begin(reliable_list)
+    let last = list_prev(e.incoming_links, reliable_list, current)
+    list_move_to_end(mut e.incoming_links, mut reliable_list, first, last, mut e.peers[slot].dispatched_commands)
+    e.peers[slot].channels[ch].incoming_reliable_commands = reliable_list
+    enqueue_dispatch(mut e, slot)
+
+    if !list_is_empty(e.peers[slot].channels[ch].incoming_unreliable_commands) {
+        dispatch_incoming_unreliable_commands(mut e, slot, channel, queued)
+    }
+}
+
+/// Port of enet_peer_queue_incoming_command (peer.c).
+@overflow(wrap)
+priv fn queue_incoming_command(
+    mut e: Engine,
+    slot: u64,
+    command: blenet.wire.Command,
+    data: [u8],
+    data_length: u64,
+    delivery: Delivery,
+    fragment_count: u32,
+) -> Queued {
+    if e.peers[slot].state == .DisconnectLater {
+        return if fragment_count > 0 { .Failed } else { .Discarded }
+    }
+
+    let channel = command.header.channel_id
+    let ch = channel.to_u64()
+    let incoming_rel = e.peers[slot].channels[ch].incoming_reliable_sequence_number
+    let incoming_unrel = e.peers[slot].channels[ch].incoming_unreliable_sequence_number
+    let cmd_num = command.header.command
+    let reliable_seq: u16 = 0
+    let unreliable_seq: u16 = 0
+
+    if cmd_num != blenet.wire.COMMAND_SEND_UNSEQUENCED {
+        reliable_seq = command.header.reliable_sequence_number
+        let reliable_window = reliable_seq / RELIABLE_WINDOW_SIZE
+        let current_window = incoming_rel / RELIABLE_WINDOW_SIZE
+        if reliable_seq < incoming_rel { reliable_window += RELIABLE_WINDOWS }
+        if reliable_window < current_window ||
+           reliable_window >= current_window + FREE_RELIABLE_WINDOWS - 1 {
+            return if fragment_count > 0 { .Failed } else { .Discarded }
+        }
+    }
+
+    let current = NIL
+    if cmd_num == blenet.wire.COMMAND_SEND_FRAGMENT || cmd_num == blenet.wire.COMMAND_SEND_RELIABLE {
+        if reliable_seq == incoming_rel {
+            return if fragment_count > 0 { .Failed } else { .Discarded }
+        }
+        let list = e.peers[slot].channels[ch].incoming_reliable_commands
+        current = list_prev(e.incoming_links, list, NIL)
+        while current != NIL {
+            let entry_rel = e.incoming[current.to_u64()].reliable_sequence_number
+            if reliable_seq >= incoming_rel {
+                if entry_rel < incoming_rel {
+                    current = list_prev(e.incoming_links, list, current)
+                    continue
+                }
+            } else if entry_rel >= incoming_rel {
+                break
+            }
+            if entry_rel <= reliable_seq {
+                if entry_rel < reliable_seq { break }
+                return if fragment_count > 0 { .Failed } else { .Discarded }
+            }
+            current = list_prev(e.incoming_links, list, current)
+        }
+    } else if cmd_num == blenet.wire.COMMAND_SEND_UNRELIABLE ||
+              cmd_num == blenet.wire.COMMAND_SEND_UNRELIABLE_FRAGMENT {
+        unreliable_seq = match command.body {
+            .SendUnreliable { unreliable_sequence_number, .. } => unreliable_sequence_number,
+            .SendUnreliableFragment(f) => f.start_sequence_number,
+            _ => 0,
+        }
+        if reliable_seq == incoming_rel && unreliable_seq <= incoming_unrel {
+            return if fragment_count > 0 { .Failed } else { .Discarded }
+        }
+        let list = e.peers[slot].channels[ch].incoming_unreliable_commands
+        current = list_prev(e.incoming_links, list, NIL)
+        while current != NIL {
+            // Matches peer.c:927: upstream checks the incoming command, not the list entry.
+            if cmd_num == blenet.wire.COMMAND_SEND_UNSEQUENCED {
+                current = list_prev(e.incoming_links, list, current)
+                continue
+            }
+            let entry = e.incoming[current.to_u64()]
+            let entry_rel = entry.reliable_sequence_number
+            let entry_unrel = entry.unreliable_sequence_number
+            if reliable_seq >= incoming_rel {
+                if entry_rel < incoming_rel {
+                    current = list_prev(e.incoming_links, list, current)
+                    continue
+                }
+            } else if entry_rel >= incoming_rel {
+                break
+            }
+            if entry_rel < reliable_seq { break }
+            if entry_rel > reliable_seq {
+                current = list_prev(e.incoming_links, list, current)
+                continue
+            }
+            if entry_unrel <= unreliable_seq {
+                if entry_unrel < unreliable_seq { break }
+                return if fragment_count > 0 { .Failed } else { .Discarded }
+            }
+            current = list_prev(e.incoming_links, list, current)
+        }
+    } else if cmd_num == blenet.wire.COMMAND_SEND_UNSEQUENCED {
+        current = NIL
+    } else {
+        return if fragment_count > 0 { .Failed } else { .Discarded }
+    }
+
+    if e.peers[slot].total_waiting_data >= e.maximum_waiting_data { return .Failed }
+
+    let fragments: Vec<u32> = if fragment_count > 0 {
+        if fragment_count > blenet.wire.MAXIMUM_FRAGMENT_COUNT { return .Failed }
+        let words = (fragment_count.to_u64() + 31) / 32
+        Vec.filled(words, 0u32)
+    } else {
+        []
+    }
+    let payload: Vec<u8> = if fragment_count > 0 {
+        Vec.filled(data_length, 0u8)
+    } else {
+        data[..data_length].to_vec()
+    }
+    e.peers[slot].total_waiting_data += payload.len()
+
+    let index = incoming_alloc(mut e, IncomingCommand {
+        reliable_sequence_number: command.header.reliable_sequence_number,
+        unreliable_sequence_number: unreliable_seq,
+        command,
+        fragment_count,
+        fragments_remaining: fragment_count,
+        fragments: move fragments,
+        data: move payload,
+        delivery,
+    })
+
+    if cmd_num == blenet.wire.COMMAND_SEND_FRAGMENT || cmd_num == blenet.wire.COMMAND_SEND_RELIABLE {
+        let list = e.peers[slot].channels[ch].incoming_reliable_commands
+        let pos = list_next(e.incoming_links, list, current)
+        list_insert_before(mut e.incoming_links, mut list, pos, index)
+        e.peers[slot].channels[ch].incoming_reliable_commands = list
+        dispatch_incoming_reliable_commands(mut e, slot, channel, index)
+    } else {
+        let list = e.peers[slot].channels[ch].incoming_unreliable_commands
+        // With current == NIL for SEND_UNSEQUENCED, list_next yields list.head,
+        // so unsequenced inserts at the front just like peer.c:998.
+        let pos = list_next(e.incoming_links, list, current)
+        list_insert_before(mut e.incoming_links, mut list, pos, index)
+        e.peers[slot].channels[ch].incoming_unreliable_commands = list
+        dispatch_incoming_unreliable_commands(mut e, slot, channel, index)
+    }
+
+    .Command(index)
+}
+
+/// Port of enet_protocol_handle_send_reliable (protocol.c).
+priv fn handle_send_reliable(
+    mut e: Engine,
+    slot: u64,
+    command: blenet.wire.Command,
+    payload: [u8],
+) -> Handled {
+    let state = e.peers[slot].state
+    if command.header.channel_id.to_u64() >= e.peers[slot].channels.len() ||
+       (state != .Connected && state != .DisconnectLater) {
+        return .Stop
+    }
+    if payload.len() > e.maximum_packet_size { return .Stop }
+    match queue_incoming_command(mut e, slot, command, payload, payload.len(), .Reliable, 0) {
+        .Failed => .Stop,
+        _ => .Continue,
+    }
+}
+
+/// Port of enet_protocol_handle_send_unreliable (protocol.c).
+priv fn handle_send_unreliable(
+    mut e: Engine,
+    slot: u64,
+    command: blenet.wire.Command,
+    payload: [u8],
+) -> Handled {
+    let state = e.peers[slot].state
+    if command.header.channel_id.to_u64() >= e.peers[slot].channels.len() ||
+       (state != .Connected && state != .DisconnectLater) {
+        return .Stop
+    }
+    if payload.len() > e.maximum_packet_size { return .Stop }
+    let delivery = Delivery.Unreliable { unreliable_fragments: false }
+    match queue_incoming_command(mut e, slot, command, payload, payload.len(), delivery, 0) {
+        .Failed => .Stop,
+        _ => .Continue,
+    }
+}
+
+/// Port of enet_protocol_handle_send_unsequenced (protocol.c).
+priv fn handle_send_unsequenced(
+    mut e: Engine,
+    slot: u64,
+    command: blenet.wire.Command,
+    payload: [u8],
+) -> Handled {
+    let .SendUnsequenced { unsequenced_group, .. } = command.body else { return .Stop }
+    let state = e.peers[slot].state
+    if command.header.channel_id.to_u64() >= e.peers[slot].channels.len() ||
+       (state != .Connected && state != .DisconnectLater) {
+        return .Stop
+    }
+    if payload.len() > e.maximum_packet_size { return .Stop }
+
+    let group_raw = unsequenced_group.to_u32()
+    let index = group_raw % UNSEQUENCED_WINDOW_SIZE
+    let cur_base = e.peers[slot].incoming_unsequenced_group.to_u32()
+    let adjusted = if group_raw < cur_base { group_raw + 0x10000 } else { group_raw }
+    if adjusted >= cur_base + FREE_UNSEQUENCED_WINDOWS * UNSEQUENCED_WINDOW_SIZE {
+        return .Continue
+    }
+    let wrapped = adjusted & 0xFFFF
+    let new_base = wrapped.wrapping_sub(index)
+    let word = (index / 32).to_u64()
+    let bit: u32 = 1u32 << (index % 32)
+    if new_base != cur_base {
+        e.peers[slot].incoming_unsequenced_group = new_base.to_u16()
+        let window = e.peers[slot].unsequenced_window.view_of_mut()
+        std.slice.fill(mut window, 0u32)
+    } else if (e.peers[slot].unsequenced_window[word] & bit) != 0 {
+        return .Continue
+    }
+
+    let delivery = Delivery.Unsequenced { unreliable_fragments: false }
+    if queue_incoming_command(mut e, slot, command, payload, payload.len(), delivery, 0) is .Failed {
+        return .Stop
+    }
+    e.peers[slot].unsequenced_window[word] |= bit
+    .Continue
+}

@@ -128,6 +128,18 @@ priv fn process_incoming_body(
                 let .Some(slot) = slot_opt else { break }
                 handle_ping(mut e, slot, cmd)
             },
+            .SendReliable { payload } => {
+                let .Some(slot) = slot_opt else { break }
+                handle_send_reliable(mut e, slot, cmd, body[payload.offset..payload.offset + payload.len])
+            },
+            .SendUnreliable { payload, .. } => {
+                let .Some(slot) = slot_opt else { break }
+                handle_send_unreliable(mut e, slot, cmd, body[payload.offset..payload.offset + payload.len])
+            },
+            .SendUnsequenced { payload, .. } => {
+                let .Some(slot) = slot_opt else { break }
+                handle_send_unsequenced(mut e, slot, cmd, body[payload.offset..payload.offset + payload.len])
+            },
             _ => Handled.Stop,
         }
         if handled is .Stop { break }
