@@ -33,6 +33,12 @@ pub fn Host.open(bind: std.sys.SocketAddr, config: Config) -> Host
     let socket = std.sys.bind_udp(bind)?
     errdefer std.sys.Net.close_quiet(move socket)
     std.sys.Net.set_nonblocking(socket, true)?
+    // Match enet_host_create (host.c:64); ignore ENOTSUP so std.sim.NetEnv can open a Host.
+    if (try std.sys.Net.set_broadcast(socket, true)) is .Err(err) {
+        if !(err.kind is .Other { code } && code == std.os.ENOTSUP) {
+            fail err
+        }
+    }
     let local_port = std.sys.Net.local_port(socket)?
     let local = bind.with_port(local_port)
 

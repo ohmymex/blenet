@@ -41,7 +41,7 @@ Each CI platform also runs `blood check`, `blood lint` and `blood test`; Linux a
 - Big-endian machines: no test has run on one.
 - C ENet versions other than `5aa1b68` as the remote peer.
 - Socket buffer sizes. `enet_host_create` sets `SO_RCVBUF` and `SO_SNDBUF` to 256 KiB; `Host.open` leaves the system defaults because `std.sys.Net` in Blood 0.0.28 has no setter for them.
-- Broadcast. `enet_host_create` enables `SO_BROADCAST` and `Host.open` does not, so sending to a broadcast address is untested.
+- Broadcast. `Host.open` calls `std.sys.Net.set_broadcast(socket, true)` (ignoring `ENOTSUP` because `std.sim.NetEnv` in Blood 0.0.28 returns it). [src/host_live_tests.blood](src/host_live_tests.blood) checks that sending to `255.255.255.255:19999` is not refused with permission denied (it accepts unreachable or address errors on hosts without a broadcast route); LAN broadcast delivery and replies are untested.
 - Upstream packet loss statistics (`packetLoss`, `packetLossVariance`) are not ported, so `PeerInfo` has no loss figure.
 - Custom checksum and compressor hooks are covered by engine tests only; the C peer in the matrix knows only CRC32 and the range coder.
 
