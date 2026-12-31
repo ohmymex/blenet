@@ -1,0 +1,143 @@
+namespace blenet.wire
+
+priv fn wire_bytes(mut t: std.Tape) -> Vec<u8> {
+    // Short inputs put more cuts inside the header and the first CONNECT.
+    let limit: u64 = if t.pick(16) == 1 { MAXIMUM_MTU.to_u64() } else { 64 }
+    t.bytes(limit)
+}
+
+priv fn scan_commands(body: [u8]) -> u64 {
+    let cursor = CommandCursor.new()
+    let count: u64 = 0
+    let offset: u64 = 0
+    while cursor.next(body) is .Some(cmd) {
+        count += 1
+        assert count <= body.len() / 4
+        assert cmd.header.command == (body[offset] & COMMAND_MASK)
+        offset += command_size(cmd.header.command)
+        if body_payload_span(cmd.body) is .Some(span) {
+            assert span.offset == offset
+            offset += span.len
+        }
+        assert offset <= body.len()
+    }
+    assert (cursor.stop_reason() is .End) == (offset == body.len())
+    assert cursor.next(body).is_none()
+    count
+}
+
+@budget(max_heap_allocs: 0)
+priv fn scan_datagram(datagram: [u8], has_checksum: bool) -> u64 {
+    let sent_time = datagram.len() >= 2 && (datagram[0] & 0x80) != 0
+    let size: u64 = if sent_time { 4 } else { 2 }
+    if has_checksum { size += 4 }
+
+    let .Ok(decoded) = try read_header(datagram, has_checksum) else {
+        assert datagram.len() < size
+        return 0
+    }
+    assert decoded.body_offset == size
+    assert decoded.checksum.is_some() == has_checksum
+    scan_commands(datagram[decoded.body_offset..])
+}
+
+test "header decode and cursor do not allocate" {
+    let ping: [u8; 8] = [0x80, 0, 0, 0x10, 0x05, 0xFF, 0, 1]
+    assert scan_datagram(ping, false) == 1
+    let pair: [u8; 19] = [
+        0, 1, 0xCB, 0xF4, 0x39, 0x26,
+        0x05, 0xFF, 0, 1,
+        0x86, 0, 0, 2, 0, 3, 1, 2, 3,
+    ]
+    assert scan_datagram(pair, true) == 2
+}
+
+test "fuzz: header and command cursor never trap" (seed: u64, mut t: std.Tape) {
+    let datagram = wire_bytes(mut t)
+    let _ = scan_datagram(datagram, false)
+    let _ = scan_datagram(datagram, true)
+    // Exercise the cursor even when neither header fits.
+    let _ = scan_commands(datagram)
+}
+
+test "fuzz: CRC32 matches IEEE across buffer splits" (seed: u64, mut t: std.Tape) {
+    let bytes = wire_bytes(mut t)
+    let cut = t.pick(bytes.len() + 1)
+    let crc = blenet.Crc32.new()
+    crc.update(bytes[..cut])
+    crc.update(bytes[cut..])
+    let expected = std.hash.crc32(bytes)
+    assert crc.finish() == expected
+    assert blenet.crc32(bytes) == expected
+}
+
+test "fuzz: encode then decode is identity" (seed: u64, mut t: std.Tape) {
+    let command = (1 + t.pick(12)).to_u8()
+    let header = CommandHeader {
+        command,
+        acknowledge: t.bool(),
+        unsequenced: t.bool(),
+        channel_id: t.draw<u8>(),
+        reliable_sequence_number: t.draw<u16>(),
+    }
+    let bytes: Vec<u8> = if is_data_command(command) { wire_bytes(mut t) } else { [] }
+    let payload = Span { offset: command_size(command), len: bytes.len() }
+    let body: Body = match command {
+        COMMAND_ACKNOWLEDGE => .Acknowledge {
+            received_reliable_sequence_number: t.draw<u16>(),
+            received_sent_time: t.draw<u16>(),
+        },
+        COMMAND_CONNECT | COMMAND_VERIFY_CONNECT => {
+            let fields = Connect {
+                outgoing_peer_id: t.draw<u16>(),
+                incoming_session_id: t.draw<u8>(),
+                outgoing_session_id: t.draw<u8>(),
+                mtu: t.draw<u32>(),
+                window_size: t.draw<u32>(),
+                channel_count: t.draw<u32>(),
+                incoming_bandwidth: t.draw<u32>(),
+                outgoing_bandwidth: t.draw<u32>(),
+                packet_throttle_interval: t.draw<u32>(),
+                packet_throttle_acceleration: t.draw<u32>(),
+                packet_throttle_deceleration: t.draw<u32>(),
+                connect_id: t.draw<u32>(),
+                data: if command == COMMAND_CONNECT { t.draw<u32>() } else { 0 },
+            }
+            if command == COMMAND_CONNECT { .Connect(fields) } else { .VerifyConnect(fields) }
+        },
+        COMMAND_DISCONNECT => .Disconnect { data: t.draw<u32>() },
+        COMMAND_SEND_RELIABLE => .SendReliable { payload },
+        COMMAND_SEND_UNRELIABLE => .SendUnreliable {
+            unreliable_sequence_number: t.draw<u16>(),
+            payload,
+        },
+        COMMAND_SEND_FRAGMENT | COMMAND_SEND_UNRELIABLE_FRAGMENT => {
+            let fragment = Fragment {
+                start_sequence_number: t.draw<u16>(),
+                fragment_count: t.draw<u32>(),
+                fragment_number: t.draw<u32>(),
+                total_length: t.draw<u32>(),
+                fragment_offset: t.draw<u32>(),
+                payload,
+            }
+            if command == COMMAND_SEND_FRAGMENT { .SendFragment(fragment) }
+            else { .SendUnreliableFragment(fragment) }
+        },
+        COMMAND_SEND_UNSEQUENCED => .SendUnsequenced { unsequenced_group: t.draw<u16>(), payload },
+        COMMAND_BANDWIDTH_LIMIT => .BandwidthLimit {
+            incoming_bandwidth: t.draw<u32>(),
+            outgoing_bandwidth: t.draw<u32>(),
+        },
+        COMMAND_THROTTLE_CONFIGURE => .ThrottleConfigure {
+            interval: t.draw<u32>(),
+            acceleration: t.draw<u32>(),
+            deceleration: t.draw<u32>(),
+        },
+        _ => {
+            assert command == COMMAND_PING
+            .Ping
+        },
+    }
+    let cmd = Command { header, body }
+    assert round_trip_one(cmd, bytes)? == cmd
+}

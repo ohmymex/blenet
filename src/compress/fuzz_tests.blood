@@ -1,0 +1,31 @@
+namespace blenet.compress
+
+test "fuzz: range decoder never traps and respects limit" (seed: u64, mut t: std.Tape) {
+    let limit = t.pick(8193)
+    let input = t.bytes(512)
+    let rc = RangeCoder.new()
+    let out = std.bytes.Bytes.new()
+    let decoded = try rc.decompress(input, limit, mut out)
+    assert out.len() <= limit
+    match decoded {
+        .Ok(n) => assert n == out.len(),
+        .Err(_) => assert out.is_empty(),
+    }
+}
+
+test "range decoder preserves earlier bytes when the output limit is too small" {
+    // The upstream repeat.txt stream expands to 512 zero bytes.
+    let packed = b"\x01\x03\xE8\x61\xEF\xCD\x97\xDB"
+    let rc = RangeCoder.new()
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b"keep")
+    for limit in [0u64, 511] {
+        assert (try rc.decompress(packed, limit, mut out)).is_err()
+        assert out.view_of() == b"keep"
+    }
+
+    let zeros = Vec.filled(512, 0u8)
+    assert rc.decompress(packed, 512, mut out)? == 512
+    assert out.view_range(0, 4) == b"keep"
+    assert out.view_of()[4..] == zeros.view_of()
+}
