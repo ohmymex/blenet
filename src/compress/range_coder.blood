@@ -1,0 +1,580 @@
+namespace blenet.compress
+
+const RANGE_CODER_TOP: u32 = 1u32 << 24
+const RANGE_CODER_BOTTOM: u32 = 1u32 << 16
+
+const CONTEXT_SYMBOL_DELTA: u16 = 3
+const CONTEXT_SYMBOL_MINIMUM: u16 = 1
+const CONTEXT_ESCAPE_MINIMUM: u16 = 1
+
+const SUBCONTEXT_ORDER: u64 = 2
+const SUBCONTEXT_SYMBOL_DELTA: u16 = 2
+const SUBCONTEXT_ESCAPE_DELTA: u16 = 5
+
+const SYMBOLS_COUNT: u64 = 4096
+const RESCALE_TOTAL_LIMIT: u16 = 0xFF00
+
+/// Port of ENetSymbol (compress.c).
+@derive(Copy)
+priv struct Symbol {
+    value: u8 = 0
+    count: u8 = 0
+    under: u16 = 0
+    left: u16 = 0
+    right: u16 = 0
+    symbols: u16 = 0
+    escapes: u16 = 0
+    total: u16 = 0
+    parent: u16 = 0
+}
+
+/// Port of ENetRangeCoder (compress.c).
+/// Holds a reusable 4096-symbol table so calls avoid per-datagram allocation.
+pub struct RangeCoder {
+    priv symbols: Vec<Symbol>
+    priv next_symbol: u64 = 0
+    priv order: u64 = 0
+    priv predicted: u16 = 0
+    priv root: u16 = 0
+    priv encode_low: u32 = 0
+    priv encode_range: u32 = 0
+    priv decode_low: u32 = 0
+    priv decode_code: u32 = 0
+    priv decode_range: u32 = 0
+    priv in_pos: u64 = 0
+}
+
+/// Port of enet_range_coder_create (compress.c).
+pub fn RangeCoder.new() -> RangeCoder {
+    RangeCoder {
+        symbols: Vec.filled(SYMBOLS_COUNT, Symbol {}),
+    }
+}
+
+priv fn neg_low_mask(low: u32) -> u32 {
+    0u32.wrapping_sub(low) & (RANGE_CODER_BOTTOM - 1)
+}
+
+priv fn RangeCoder.symbol_create(mut rc: RangeCoder, value: u8, count: u8) -> Option<u16> {
+    if rc.next_symbol >= SYMBOLS_COUNT { return .None }
+    let idx = rc.next_symbol
+    rc.next_symbol += 1
+    rc.symbols[idx] = Symbol {
+        value,
+        count,
+        under: count.to_u16(),
+    }
+    .Some(idx.to_u16())
+}
+
+priv fn RangeCoder.context_create(mut rc: RangeCoder, escapes: u16, minimum: u16) -> Option<u16> {
+    let ctx = rc.symbol_create(0, 0)?
+    let i = ctx.to_u64()
+    rc.symbols[i].escapes = escapes
+    rc.symbols[i].total = escapes.wrapping_add(256u16.wrapping_mul(minimum))
+    rc.symbols[i].symbols = 0
+    .Some(ctx)
+}
+
+/// Port of enet_symbol_rescale (compress.c).
+priv fn RangeCoder.symbol_rescale(mut rc: RangeCoder, start: u16) -> u16 {
+    loop (idx: u16 = start, total: u16 = 0) {
+        let i = idx.to_u64()
+        let c = rc.symbols[i].count
+        let next_count = c - (c >> 1)
+        rc.symbols[i].count = next_count
+        let under = next_count.to_u16()
+        let left_off = rc.symbols[i].left
+        if left_off != 0 {
+            under = under.wrapping_add(rc.symbol_rescale(idx.wrapping_add(left_off)))
+        }
+        rc.symbols[i].under = under
+        let next_total = total.wrapping_add(under)
+        let right_off = rc.symbols[i].right
+        if right_off == 0 {
+            break next_total
+        }
+        continue(idx.wrapping_add(right_off), next_total)
+    }
+}
+
+priv fn RangeCoder.context_rescale(mut rc: RangeCoder, context: u16, minimum: u16) {
+    let ci = context.to_u64()
+    let sym_off = rc.symbols[ci].symbols
+    let base: u16 = if sym_off != 0 {
+        rc.symbol_rescale(context.wrapping_add(sym_off))
+    } else {
+        0
+    }
+    let esc = rc.symbols[ci].escapes
+    let next_esc = esc - (esc >> 1)
+    rc.symbols[ci].escapes = next_esc
+    rc.symbols[ci].total = base.wrapping_add(next_esc).wrapping_add(256u16.wrapping_mul(minimum))
+}
+
+priv fn RangeCoder.free_symbols(mut rc: RangeCoder) -> bool {
+    if rc.next_symbol >= SYMBOLS_COUNT - SUBCONTEXT_ORDER {
+        rc.next_symbol = 0
+        let .Some(root) = rc.context_create(CONTEXT_ESCAPE_MINIMUM, CONTEXT_SYMBOL_MINIMUM) else {
+            return false
+        }
+        rc.root = root
+        rc.predicted = 0
+        rc.order = 0
+    }
+    true
+}
+
+// Replaces C's `uint16 *parent`: true writes rc.predicted, false writes symbols[parent_idx].parent.
+priv fn RangeCoder.set_parent(mut rc: RangeCoder, parent_is_root: bool, parent_idx: u16, sym: u16) {
+    if parent_is_root {
+        rc.predicted = sym
+    } else {
+        rc.symbols[parent_idx.to_u64()].parent = sym
+    }
+}
+
+@derive(Copy)
+priv struct EncodeHit {
+    symbol: u16
+    under: u16
+    count: u16
+}
+
+priv fn RangeCoder.context_encode(
+    mut rc: RangeCoder,
+    context: u16,
+    value: u8,
+    update: u16,
+    minimum: u16,
+) -> Option<EncodeHit> {
+    let under = value.to_u16().wrapping_mul(minimum)
+    let count = minimum
+    let ci = context.to_u64()
+    let first = rc.symbols[ci].symbols
+    if first == 0 {
+        let sym = rc.symbol_create(value, update.to_u8())?
+        rc.symbols[ci].symbols = sym.wrapping_sub(context)
+        return .Some(EncodeHit { symbol: sym, under, count })
+    }
+    loop (node: u16 = context.wrapping_add(first), cur_under: u16 = under) {
+        let ni = node.to_u64()
+        let nv = rc.symbols[ni].value
+        if value < nv {
+            rc.symbols[ni].under = rc.symbols[ni].under.wrapping_add(update)
+            let left_off = rc.symbols[ni].left
+            if left_off != 0 {
+                continue(node.wrapping_add(left_off), cur_under)
+            }
+            let sym = rc.symbol_create(value, update.to_u8())?
+            rc.symbols[ni].left = sym.wrapping_sub(node)
+            break .Some(EncodeHit { symbol: sym, under: cur_under, count })
+        }
+        if value > nv {
+            let next_under = cur_under.wrapping_add(rc.symbols[ni].under)
+            let right_off = rc.symbols[ni].right
+            if right_off != 0 {
+                continue(node.wrapping_add(right_off), next_under)
+            }
+            let sym = rc.symbol_create(value, update.to_u8())?
+            rc.symbols[ni].right = sym.wrapping_sub(node)
+            break .Some(EncodeHit { symbol: sym, under: next_under, count })
+        }
+        let nc = rc.symbols[ni].count.to_u16()
+        let ret_count = count.wrapping_add(nc)
+        let ret_under = cur_under.wrapping_add(rc.symbols[ni].under).wrapping_sub(nc)
+        rc.symbols[ni].under = rc.symbols[ni].under.wrapping_add(update)
+        rc.symbols[ni].count = rc.symbols[ni].count.wrapping_add(update.to_u8())
+        break .Some(EncodeHit { symbol: node, under: ret_under, count: ret_count })
+    }
+}
+
+priv fn push_output(mut out: std.bytes.Bytes, start_len: u64, limit: u64, byte: u8) -> bool {
+    if out.len() - start_len >= limit {
+        out.truncate(start_len)
+        return false
+    }
+    out.push_byte(byte)
+    true
+}
+
+priv fn RangeCoder.range_encode(
+    mut rc: RangeCoder,
+    under: u32,
+    count: u16,
+    total: u16,
+    start_len: u64,
+    limit: u64,
+    mut out: std.bytes.Bytes,
+) -> bool {
+    if total == 0 {
+        out.truncate(start_len)
+        return false
+    }
+    rc.encode_range = rc.encode_range / total.to_u32()
+    rc.encode_low = rc.encode_low.wrapping_add(under.wrapping_mul(rc.encode_range))
+    rc.encode_range = rc.encode_range.wrapping_mul(count.to_u32())
+    loop () {
+        if (rc.encode_low ^ rc.encode_low.wrapping_add(rc.encode_range)) >= RANGE_CODER_TOP {
+            if rc.encode_range >= RANGE_CODER_BOTTOM {
+                break true
+            }
+            rc.encode_range = neg_low_mask(rc.encode_low)
+        }
+        if !push_output(mut out, start_len, limit, (rc.encode_low >> 24).to_u8()) {
+            break false
+        }
+        rc.encode_range = rc.encode_range << 8
+        rc.encode_low = rc.encode_low << 8
+    }
+}
+
+/// Port of enet_range_coder_compress (compress.c).
+/// Returns 0 and leaves `out` at its entry length if input is empty or output exceeds `limit`.
+pub fn RangeCoder.compress(
+    mut rc: RangeCoder,
+    input: [u8],
+    limit: u64,
+    mut out: std.bytes.Bytes,
+) -> u64 {
+    let start_len = out.len()
+    if input.len() == 0 || limit == 0 {
+        return 0
+    }
+    rc.encode_low = 0
+    rc.encode_range = 0xFFFFFFFF
+    rc.next_symbol = 0
+    rc.order = 0
+    rc.predicted = 0
+    let .Some(root) = rc.context_create(CONTEXT_ESCAPE_MINIMUM, CONTEXT_SYMBOL_MINIMUM) else {
+        return 0
+    }
+    rc.root = root
+
+    for value in input {
+        let parent_is_root = true
+        let parent_idx: u16 = 0
+        let subcontext = rc.predicted
+        let matched = false
+
+        while subcontext != rc.root {
+            let si = subcontext.to_u64()
+            let .Some(hit) = rc.context_encode(subcontext, value, SUBCONTEXT_SYMBOL_DELTA, 0) else {
+                out.truncate(start_len)
+                return 0
+            }
+            rc.set_parent(parent_is_root, parent_idx, hit.symbol)
+            parent_is_root = false
+            parent_idx = hit.symbol
+            let total = rc.symbols[si].total
+            if hit.count > 0 {
+                let under = rc.symbols[si].escapes.to_u32().wrapping_add(hit.under.to_u32())
+                if !rc.range_encode(under, hit.count, total, start_len, limit, mut out) {
+                    return 0
+                }
+            } else {
+                let esc = rc.symbols[si].escapes
+                if esc > 0 && esc < total {
+                    if !rc.range_encode(0, esc, total, start_len, limit, mut out) {
+                        return 0
+                    }
+                }
+                rc.symbols[si].escapes = esc.wrapping_add(SUBCONTEXT_ESCAPE_DELTA)
+                rc.symbols[si].total = rc.symbols[si].total.wrapping_add(SUBCONTEXT_ESCAPE_DELTA)
+            }
+            rc.symbols[si].total = rc.symbols[si].total.wrapping_add(SUBCONTEXT_SYMBOL_DELTA)
+            if hit.count > 0xFFu16 - 2 * SUBCONTEXT_SYMBOL_DELTA || rc.symbols[si].total > RESCALE_TOTAL_LIMIT {
+                rc.context_rescale(subcontext, 0)
+            }
+            if hit.count > 0 {
+                matched = true
+                break
+            }
+            subcontext = rc.symbols[si].parent
+        }
+
+        if !matched {
+            let ri = rc.root.to_u64()
+            let .Some(hit) = rc.context_encode(rc.root, value, CONTEXT_SYMBOL_DELTA, CONTEXT_SYMBOL_MINIMUM) else {
+                out.truncate(start_len)
+                return 0
+            }
+            rc.set_parent(parent_is_root, parent_idx, hit.symbol)
+            let total = rc.symbols[ri].total
+            let under = rc.symbols[ri].escapes.to_u32().wrapping_add(hit.under.to_u32())
+            if !rc.range_encode(under, hit.count, total, start_len, limit, mut out) {
+                return 0
+            }
+            rc.symbols[ri].total = rc.symbols[ri].total.wrapping_add(CONTEXT_SYMBOL_DELTA)
+            if hit.count > 0xFFu16 - 2 * CONTEXT_SYMBOL_DELTA + CONTEXT_SYMBOL_MINIMUM || rc.symbols[ri].total > RESCALE_TOTAL_LIMIT {
+                rc.context_rescale(rc.root, CONTEXT_SYMBOL_MINIMUM)
+            }
+        }
+
+        if rc.order >= SUBCONTEXT_ORDER {
+            rc.predicted = rc.symbols[rc.predicted.to_u64()].parent
+        } else {
+            rc.order += 1
+        }
+        if !rc.free_symbols() {
+            out.truncate(start_len)
+            return 0
+        }
+    }
+
+    while rc.encode_low != 0 {
+        if !push_output(mut out, start_len, limit, (rc.encode_low >> 24).to_u8()) {
+            return 0
+        }
+        rc.encode_low = rc.encode_low << 8
+    }
+
+    out.len() - start_len
+}
+
+priv fn RangeCoder.range_read(mut rc: RangeCoder, total: u16) -> Option<u16> {
+    if total == 0 { return .None }
+    rc.decode_range = rc.decode_range / total.to_u32()
+    if rc.decode_range == 0 { return .None }
+    let code = rc.decode_code.wrapping_sub(rc.decode_low) / rc.decode_range
+    .Some(code.to_u16())
+}
+
+priv fn RangeCoder.range_decode(mut rc: RangeCoder, input: [u8], under: u32, count: u16) {
+    rc.decode_low = rc.decode_low.wrapping_add(under.wrapping_mul(rc.decode_range))
+    rc.decode_range = rc.decode_range.wrapping_mul(count.to_u32())
+    loop () {
+        if (rc.decode_low ^ rc.decode_low.wrapping_add(rc.decode_range)) >= RANGE_CODER_TOP {
+            if rc.decode_range >= RANGE_CODER_BOTTOM {
+                break
+            }
+            rc.decode_range = neg_low_mask(rc.decode_low)
+        }
+        rc.decode_code = rc.decode_code << 8
+        if rc.in_pos < input.len() {
+            rc.decode_code |= input[rc.in_pos].to_u32()
+            rc.in_pos += 1
+        }
+        rc.decode_range = rc.decode_range << 8
+        rc.decode_low = rc.decode_low << 8
+    }
+}
+
+@derive(Copy)
+priv struct DecodeHit {
+    value: u8
+    symbol: u16
+    under: u16
+    count: u16
+}
+
+priv fn RangeCoder.context_decode(
+    mut rc: RangeCoder,
+    context: u16,
+    code: u16,
+    update: u16,
+    minimum: u16,
+    is_root: bool,
+) -> Option<DecodeHit> {
+    let ci = context.to_u64()
+    let first = rc.symbols[ci].symbols
+    if first == 0 {
+        if !is_root || minimum == 0 { return .None }
+        let value = (code / minimum).to_u8()
+        let under = code.wrapping_sub(code % minimum)
+        let sym = rc.symbol_create(value, update.to_u8())?
+        rc.symbols[ci].symbols = sym.wrapping_sub(context)
+        return .Some(DecodeHit { value, symbol: sym, under, count: minimum })
+    }
+    loop (node: u16 = context.wrapping_add(first), cur_under: u16 = 0) {
+        let ni = node.to_u64()
+        let nv = rc.symbols[ni].value
+        let nunder = rc.symbols[ni].under
+        let ncount = rc.symbols[ni].count.to_u16()
+        // Match C's enet_uint16 wrapping arithmetic for after/before and signed int compare.
+        let after = cur_under.wrapping_add(nunder).wrapping_add(nv.to_u16().wrapping_add(1).wrapping_mul(minimum))
+        let before = ncount.wrapping_add(minimum)
+        if code >= after {
+            let next_under = cur_under.wrapping_add(nunder)
+            let right_off = rc.symbols[ni].right
+            if right_off != 0 {
+                continue(node.wrapping_add(right_off), next_under)
+            }
+            if !is_root || minimum == 0 { return .None }
+            let diff = code.wrapping_sub(after)
+            let value = nv.wrapping_add(1).wrapping_add((diff / minimum).to_u8())
+            let under = code.wrapping_sub(diff % minimum)
+            let sym = rc.symbol_create(value, update.to_u8())?
+            rc.symbols[ni].right = sym.wrapping_sub(node)
+            break .Some(DecodeHit { value, symbol: sym, under, count: minimum })
+        }
+        if code.to_i32() < after.to_i32() - before.to_i32() {
+            rc.symbols[ni].under = rc.symbols[ni].under.wrapping_add(update)
+            let left_off = rc.symbols[ni].left
+            if left_off != 0 {
+                continue(node.wrapping_add(left_off), cur_under)
+            }
+            if !is_root || minimum == 0 { return .None }
+            let diff = (after.to_i32() - before.to_i32() - code.to_i32() - 1).to_u32()
+            let min32 = minimum.to_u32()
+            let value = nv.wrapping_sub(1).wrapping_sub((diff / min32).to_u8())
+            let under = code.wrapping_sub((diff % min32).to_u16())
+            let sym = rc.symbol_create(value, update.to_u8())?
+            rc.symbols[ni].left = sym.wrapping_sub(node)
+            break .Some(DecodeHit { value, symbol: sym, under, count: minimum })
+        }
+        let ret_count = minimum.wrapping_add(ncount)
+        let under = after.wrapping_sub(before)
+        rc.symbols[ni].under = rc.symbols[ni].under.wrapping_add(update)
+        rc.symbols[ni].count = rc.symbols[ni].count.wrapping_add(update.to_u8())
+        break .Some(DecodeHit { value: nv, symbol: node, under, count: ret_count })
+    }
+}
+
+/// Port of enet_range_coder_decompress (compress.c).
+/// Never writes past `limit` bytes; truncates `out` back to its entry length on failure.
+pub fn RangeCoder.decompress(
+    mut rc: RangeCoder,
+    input: [u8],
+    limit: u64,
+    mut out: std.bytes.Bytes,
+) -> u64 fails { std.Malformed } {
+    let start_len = out.len()
+    if input.len() == 0 {
+        fail std.Malformed { at: 0 }
+    }
+    rc.decode_low = 0
+    rc.decode_code = 0
+    rc.decode_range = 0xFFFFFFFF
+    rc.in_pos = 0
+    rc.next_symbol = 0
+    rc.order = 0
+    rc.predicted = 0
+    let .Some(root) = rc.context_create(CONTEXT_ESCAPE_MINIMUM, CONTEXT_SYMBOL_MINIMUM) else {
+        fail std.Malformed { at: 0 }
+    }
+    rc.root = root
+
+    // Unrolled ENET_RANGE_CODER_SEED left-aligns inputs shorter than 4 bytes.
+    if rc.in_pos < input.len() {
+        rc.decode_code |= input[rc.in_pos].to_u32() << 24
+        rc.in_pos += 1
+    }
+    if rc.in_pos < input.len() {
+        rc.decode_code |= input[rc.in_pos].to_u32() << 16
+        rc.in_pos += 1
+    }
+    if rc.in_pos < input.len() {
+        rc.decode_code |= input[rc.in_pos].to_u32() << 8
+        rc.in_pos += 1
+    }
+    if rc.in_pos < input.len() {
+        rc.decode_code |= input[rc.in_pos].to_u32()
+        rc.in_pos += 1
+    }
+
+    loop () {
+        let parent_is_root = true
+        let parent_idx: u16 = 0
+        let subcontext = rc.predicted
+        let value: u8 = 0
+        let bottom: u16 = 0
+        let got_sub = false
+
+        while subcontext != rc.root {
+            let si = subcontext.to_u64()
+            let esc = rc.symbols[si].escapes
+            if esc == 0 {
+                subcontext = rc.symbols[si].parent
+                continue
+            }
+            let total = rc.symbols[si].total
+            if esc >= total {
+                subcontext = rc.symbols[si].parent
+                continue
+            }
+            let .Some(code) = rc.range_read(total) else {
+                out.truncate(start_len)
+                fail std.Malformed { at: rc.in_pos }
+            }
+            if code < esc {
+                rc.range_decode(input, 0, esc)
+                subcontext = rc.symbols[si].parent
+                continue
+            }
+            let .Some(hit) = rc.context_decode(subcontext, code - esc, SUBCONTEXT_SYMBOL_DELTA, 0, false) else {
+                out.truncate(start_len)
+                fail std.Malformed { at: rc.in_pos }
+            }
+            value = hit.value
+            bottom = hit.symbol
+            rc.range_decode(input, esc.to_u32().wrapping_add(hit.under.to_u32()), hit.count)
+            rc.symbols[si].total = rc.symbols[si].total.wrapping_add(SUBCONTEXT_SYMBOL_DELTA)
+            if hit.count > 0xFFu16 - 2 * SUBCONTEXT_SYMBOL_DELTA || rc.symbols[si].total > RESCALE_TOTAL_LIMIT {
+                rc.context_rescale(subcontext, 0)
+            }
+            got_sub = true
+            break
+        }
+
+        if !got_sub {
+            let ri = rc.root.to_u64()
+            let esc = rc.symbols[ri].escapes
+            let total = rc.symbols[ri].total
+            let .Some(code) = rc.range_read(total) else {
+                out.truncate(start_len)
+                fail std.Malformed { at: rc.in_pos }
+            }
+            if code < esc {
+                rc.range_decode(input, 0, esc)
+                break out.len() - start_len
+            }
+            let .Some(hit) = rc.context_decode(rc.root, code - esc, CONTEXT_SYMBOL_DELTA, CONTEXT_SYMBOL_MINIMUM, true) else {
+                out.truncate(start_len)
+                fail std.Malformed { at: rc.in_pos }
+            }
+            value = hit.value
+            bottom = hit.symbol
+            rc.range_decode(input, esc.to_u32().wrapping_add(hit.under.to_u32()), hit.count)
+            rc.symbols[ri].total = rc.symbols[ri].total.wrapping_add(CONTEXT_SYMBOL_DELTA)
+            if hit.count > 0xFFu16 - 2 * CONTEXT_SYMBOL_DELTA + CONTEXT_SYMBOL_MINIMUM || rc.symbols[ri].total > RESCALE_TOTAL_LIMIT {
+                rc.context_rescale(rc.root, CONTEXT_SYMBOL_MINIMUM)
+            }
+        }
+
+        let patch = rc.predicted
+        while patch != subcontext {
+            let pi = patch.to_u64()
+            let .Some(hit) = rc.context_encode(patch, value, SUBCONTEXT_SYMBOL_DELTA, 0) else {
+                out.truncate(start_len)
+                fail std.Malformed { at: rc.in_pos }
+            }
+            rc.set_parent(parent_is_root, parent_idx, hit.symbol)
+            parent_is_root = false
+            parent_idx = hit.symbol
+            if hit.count == 0 {
+                rc.symbols[pi].escapes = rc.symbols[pi].escapes.wrapping_add(SUBCONTEXT_ESCAPE_DELTA)
+                rc.symbols[pi].total = rc.symbols[pi].total.wrapping_add(SUBCONTEXT_ESCAPE_DELTA)
+            }
+            rc.symbols[pi].total = rc.symbols[pi].total.wrapping_add(SUBCONTEXT_SYMBOL_DELTA)
+            if hit.count > 0xFFu16 - 2 * SUBCONTEXT_SYMBOL_DELTA || rc.symbols[pi].total > RESCALE_TOTAL_LIMIT {
+                rc.context_rescale(patch, 0)
+            }
+            patch = rc.symbols[pi].parent
+        }
+        rc.set_parent(parent_is_root, parent_idx, bottom)
+
+        if !push_output(mut out, start_len, limit, value) {
+            fail std.Malformed { at: rc.in_pos }
+        }
+        if rc.order >= SUBCONTEXT_ORDER {
+            rc.predicted = rc.symbols[rc.predicted.to_u64()].parent
+        } else {
+            rc.order += 1
+        }
+        if !rc.free_symbols() {
+            out.truncate(start_len)
+            fail std.Malformed { at: rc.in_pos }
+        }
+    }
+}

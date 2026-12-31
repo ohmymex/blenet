@@ -1,0 +1,137 @@
+namespace blenet.compress
+
+priv struct RcVector {
+    input_len: u64
+    output_len: u64
+    input: Vec<u8>
+    output: Vec<u8>
+}
+
+priv fn load_rc_vectors() -> Vec<RcVector> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let names: Vec<str> = ["empty", "single", "ascii", "repeat", "ramp", "connect", "random"]
+    let vectors: Vec<RcVector> = []
+    for name in names {
+        let text = std.sys.Fs.read_text("testdata/range-coder/$name.txt")?
+        let input_len: u64 = 0
+        let output_len: u64 = 0
+        let input: Vec<u8> = []
+        let output: Vec<u8> = []
+        for line in text.lines() {
+            let trimmed = line.trim()
+            if trimmed.starts_with("# input-len ") {
+                let s = trimmed.replace("# input-len ", "")
+                input_len = std.num.parse_u64(s) ?? 0
+            } else if trimmed.starts_with("# output-len ") {
+                let s = trimmed.replace("# output-len ", "")
+                output_len = std.num.parse_u64(s) ?? 0
+            } else if trimmed.starts_with("input ") {
+                let hex = trimmed.replace("input ", "")
+                input = std.enc.hex_decode_vec(hex)?
+            } else if trimmed == "input" {
+                input = []
+            } else if trimmed.starts_with("output ") {
+                let hex = trimmed.replace("output ", "")
+                output = std.enc.hex_decode_vec(hex)?
+            } else if trimmed == "output" {
+                output = []
+            }
+        }
+        assert input.len() == input_len
+        assert output.len() == output_len
+        vectors.push(RcVector { input_len, output_len, input, output })
+    }
+    vectors
+}
+
+test "compress matches upstream vectors byte for byte" {
+    provide { std.sys.Host } {
+        let vectors = load_rc_vectors()?
+        assert vectors.len() == 7
+        for v in vectors {
+            let rc = RangeCoder.new()
+            let out = std.bytes.Bytes.new()
+            let n = rc.compress(v.input, v.input.len(), mut out)
+            assert n == v.output.len()
+            assert out.len() == v.output.len()
+            assert out.view_of() == v.output.view_of()
+        }
+    }
+}
+
+test "compress rolls back out when output does not fit limit" {
+    provide { std.sys.Host } {
+        let vectors = load_rc_vectors()?
+        for v in vectors {
+            if v.output_len > 0 { continue }
+            let rc = RangeCoder.new()
+            let out = std.bytes.Bytes.new()
+            out.push_bytes(b"keep")
+            let n = rc.compress(v.input, v.input.len(), mut out)
+            assert n == 0
+            assert out.view_of() == b"keep"
+        }
+    }
+}
+
+test "decompress matches upstream vectors with output" {
+    provide { std.sys.Host } {
+        let vectors = load_rc_vectors()?
+        let tested: u64 = 0
+        for v in vectors {
+            if v.output_len == 0 { continue }
+            let rc = RangeCoder.new()
+            let out = std.bytes.Bytes.new()
+            let n = rc.decompress(v.output, v.input.len(), mut out)?
+            assert n == v.input.len()
+            assert out.view_of() == v.input.view_of()
+            tested += 1
+        }
+        assert tested == 3
+    }
+}
+
+test "decompress refuses to grow past the limit" {
+    let rc = RangeCoder.new()
+    let packed = std.bytes.Bytes.new()
+    let zeros: Vec<u8> = Vec.filled(4096, 0u8)
+    let n = rc.compress(zeros, 4096, mut packed)
+    assert n > 0
+    let out = std.bytes.Bytes.new()
+    assert (try rc.decompress(packed.view_of(), 100, mut out)).is_err()
+    assert out.len() <= 100
+}
+
+test "property: round trip random and skewed payloads" {
+    let enc = RangeCoder.new()
+    let dec = RangeCoder.new()
+    let packed = std.bytes.Bytes.with_capacity(2048)
+    let restored = std.bytes.Bytes.with_capacity(2048)
+    let step: u64 = 0
+    verify.property(seed: 7, trials: 300) { mut t =>
+        step += 1
+        let input: Vec<u8> = if (step % 2) == 1 {
+            t.bytes(2000)
+        } else {
+            let n = t.pick(2001)
+            let fill = t.pick(256).to_u8()
+            let buf: Vec<u8> = Vec.filled(n, fill)
+            let flips = t.pick(17)
+            for _ in 0..flips {
+                if n > 0 {
+                    let idx = t.pick(n)
+                    buf[idx] = t.pick(256).to_u8()
+                }
+            }
+            buf
+        }
+        packed.clear()
+        restored.clear()
+        let comp_len = enc.compress(input, input.len(), mut packed)
+        if comp_len == 0 {
+            packed.len() == 0
+        } else {
+            let dec_res = try dec.decompress(packed.view_of(), input.len(), mut restored)
+            dec_res == .Ok(input.len()) && restored.view_of() == input.view_of()
+        }
+    }
+}

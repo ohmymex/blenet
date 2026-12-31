@@ -12,5 +12,11 @@ blenet follows `lsalzman/enet` commit `5aa1b68` (2026-12-21, version 1.3.18 plus
 | `ENetProtocol` (12 commands) | `include/enet/protocol.h` | `blenet.wire.Body` | `src/wire/command.blood` |
 | `enet_protocol_handle_incoming_commands` (header parse) | `protocol.c` | `blenet.wire.read_header` | `src/wire/header.blood` |
 | `enet_protocol_handle_incoming_commands` (command parse loop) | `protocol.c` | `blenet.wire.CommandCursor.next` | `src/wire/command.blood` |
+| `ENetSymbol` | `compress.c` | `blenet.compress.Symbol` | `src/compress/range_coder.blood` |
+| `ENetRangeCoder` | `compress.c` | `blenet.compress.RangeCoder` | `src/compress/range_coder.blood` |
+| `enet_range_coder_create` | `compress.c` | `blenet.compress.RangeCoder.new` | `src/compress/range_coder.blood` |
+| `enet_symbol_rescale` | `compress.c` | `blenet.compress.RangeCoder.symbol_rescale` | `src/compress/range_coder.blood` |
+| `enet_range_coder_compress` | `compress.c` | `blenet.compress.RangeCoder.compress` | `src/compress/range_coder.blood` |
+| `enet_range_coder_decompress` | `compress.c` | `blenet.compress.RangeCoder.decompress` | `src/compress/range_coder.blood` |
 | `enet_crc32` | `packet.c:142-161` | `blenet.crc32`, `Crc32.new`, `Crc32.update`, `Crc32.finish` | `src/crc32.blood` |
 | `crcTable` | `packet.c:106-140` | `CRC_TABLE` | `src/crc32.blood` |

@@ -96,3 +96,77 @@ test "crc datagrams decoded with has_checksum false do not trap" {
         }
     }
 }
+
+test "golden vectors crc-rc mode decompress, verify CRC, and recompress all 50 datagrams" {
+    provide { std.sys.SystemFs } {
+        let scenarios: Vec<str> = [
+            "handshake",
+            "reliable_small",
+            "reliable_frag_5000",
+            "unreliable",
+            "unsequenced",
+            "ping",
+            "disconnect",
+        ]
+        let rc = blenet.compress.RangeCoder.new()
+        let plain_body = std.bytes.Bytes.with_capacity(MAXIMUM_MTU.to_u64())
+        let crc_buf = std.bytes.Bytes.with_capacity(MAXIMUM_MTU.to_u64() + 16)
+        let recompressed = std.bytes.Bytes.with_capacity(MAXIMUM_MTU.to_u64())
+        let total: u64 = 0
+        let compressed_count: u64 = 0
+
+        for sc in scenarios {
+            let datagrams = load_vector_hexes("testdata/enet-1.3.18/crc-rc/$sc.txt")?
+            assert datagrams.len() > 0
+            let connect_id: u32 = 0
+            for dg in datagrams {
+                let dh = read_header(dg, true)?
+                let .Some(expected_crc) = dh.checksum else {
+                    assert false
+                    return
+                }
+                let wire_body = dg.view_of()[dh.body_offset..]
+                let slot = dh.body_offset - 4
+
+                let body_bytes: Vec<u8> = if dh.header.compressed {
+                    plain_body.clear()
+                    let _ = rc.decompress(wire_body, MAXIMUM_MTU.to_u64(), mut plain_body)?
+                    compressed_count += 1
+                    plain_body.view_of().to_vec()
+                } else {
+                    wire_body.to_vec()
+                }
+
+                let c = CommandCursor.new()
+                let seed: u32 = connect_id
+                let first = true
+                while c.next(body_bytes) is .Some(cmd) {
+                    if first && dh.header.peer_id == MAXIMUM_PEER_ID {
+                        let .Connect(cf) = cmd.body else { assert false; return }
+                        connect_id = cf.connect_id
+                        seed = 0
+                    }
+                    first = false
+                }
+                assert c.stop_reason() is .End
+
+                // Upstream computes CRC over the header with final flags, seed, and raw body.
+                crc_buf.clear()
+                crc_buf.push_bytes(dg.view_of()[..slot])
+                crc_buf.push_u32_le(seed)
+                crc_buf.push_bytes(body_bytes)
+                assert blenet.crc32(crc_buf) == expected_crc
+
+                if dh.header.compressed {
+                    recompressed.clear()
+                    let n = rc.compress(body_bytes, body_bytes.len(), mut recompressed)
+                    assert n == wire_body.len()
+                    assert recompressed.view_of() == wire_body
+                }
+                total += 1
+            }
+        }
+        assert total == 50
+        assert compressed_count > 0
+    }
+}
