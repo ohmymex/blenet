@@ -6,9 +6,10 @@ https://github.com/lsalzman/enet at `5aa1b68` in `$OUT/enet`.
 ```sh
 OUT="$(mktemp -d)"
 sh tools/interop/build.sh "$OUT"
+blood build blenet_peer.main -o "$OUT/bin/blenet_peer"
 sh tools/interop/smoke.sh "$OUT/bin"
-sh tools/interop/matrix.sh "$OUT/bin"
-sh tools/interop/matrix.sh "$OUT/bin" --faults
+sh tools/interop/matrix.sh "$OUT/bin" --require-blenet
+sh tools/interop/matrix.sh "$OUT/bin" --require-blenet --faults
 ```
 
 Set `CC` and `AR` to override the compiler and archiver. On Windows, use Git

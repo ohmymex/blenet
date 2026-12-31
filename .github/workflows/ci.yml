@@ -65,10 +65,40 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
+      - name: Install Blood
+        run: sh tools/ci/install-blood.sh linux-x86_64
+      - name: Fetch dependencies
+        run: blood pkg fetch
       - name: Build upstream ENet and the reference peer
         run: sh tools/interop/build.sh "$RUNNER_TEMP/enet"
+      - name: Build blenet_peer
+        run: blood build blenet_peer.main -o "$RUNNER_TEMP/enet/bin/blenet_peer"
       - name: Loopback smoke test against upstream ENet
         run: sh tools/interop/smoke.sh "$RUNNER_TEMP/enet/bin"
+      - name: Interop matrix
+        run: sh tools/interop/matrix.sh "$RUNNER_TEMP/enet/bin" --require-blenet
+      - name: Interop matrix with faults
+        run: sh tools/interop/matrix.sh "$RUNNER_TEMP/enet/bin" --require-blenet --faults
+
+  interop-harness-macos:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install Blood
+        run: sh tools/ci/install-blood.sh macos-arm64
+      - name: Fetch dependencies
+        run: blood pkg fetch
+      - name: Build upstream ENet and the reference peer
+        run: sh tools/interop/build.sh "$RUNNER_TEMP/enet"
+      - name: Build blenet_peer
+        run: blood build blenet_peer.main -o "$RUNNER_TEMP/enet/bin/blenet_peer"
+      - name: Loopback smoke test against upstream ENet
+        run: sh tools/interop/smoke.sh "$RUNNER_TEMP/enet/bin"
+      - name: Interop matrix
+        run: sh tools/interop/matrix.sh "$RUNNER_TEMP/enet/bin" --require-blenet
+      - name: Interop matrix with faults
+        run: sh tools/interop/matrix.sh "$RUNNER_TEMP/enet/bin" --require-blenet --faults
 
   interop-harness-windows:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -79,9 +109,20 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v5
+      - name: Install Blood
+        shell: pwsh
+        run: ./tools/ci/install-blood.ps1
+      - name: Fetch dependencies
+        run: blood pkg fetch
       - name: Check clang
         run: clang --version
       - name: Build upstream ENet and the reference peer
         run: sh tools/interop/build.sh "$RUNNER_TEMP/enet"
+      - name: Build blenet_peer
+        run: blood build blenet_peer.main -o "$RUNNER_TEMP/enet/bin/blenet_peer.exe"
       - name: Loopback smoke test against upstream ENet
         run: sh tools/interop/smoke.sh "$RUNNER_TEMP/enet/bin"
+      - name: Interop matrix
+        run: sh tools/interop/matrix.sh "$RUNNER_TEMP/enet/bin" --require-blenet
+      - name: Interop matrix with faults
+        run: sh tools/interop/matrix.sh "$RUNNER_TEMP/enet/bin" --require-blenet --faults
