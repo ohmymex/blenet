@@ -1,0 +1,227 @@
+namespace blenet
+
+priv const WINDOW_SIZE_SCALE: u32 = 64 * 1024
+
+priv fn clamp_u32(v: u32, lo: u32, hi: u32) -> u32 {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    v
+}
+
+priv fn window_from_bandwidth(bandwidth: u32) -> u32 {
+    (bandwidth / WINDOW_SIZE_SCALE) * blenet.wire.MINIMUM_WINDOW_SIZE
+}
+
+/// Port of enet_host_connect (host.c).
+pub fn Engine.connect(
+    mut e: Engine,
+    _now_ms: u32,
+    remote: std.sys.SocketAddr,
+    channel_count: u8,
+    data: u32,
+    connect_id: u32,
+) -> PeerId fails { Error } {
+    let ch_count = clamp_u32(
+        channel_count.to_u32(),
+        blenet.wire.MINIMUM_CHANNEL_COUNT,
+        blenet.wire.MAXIMUM_CHANNEL_COUNT,
+    ).to_u64()
+
+    let found: Option<u64> = .None
+    for slot in 0..e.peers.len() {
+        if e.peers[slot].state == .Disconnected {
+            found = .Some(slot)
+            break
+        }
+    }
+    let .Some(slot) = found else { fail .NoFreePeer }
+
+    e.peers[slot].channels = Vec.filled(ch_count, Channel {})
+    e.peers[slot].state = .Connecting
+    e.peers[slot].address = remote
+    e.peers[slot].connect_id = connect_id
+    e.peers[slot].mtu = e.mtu
+    let raw_win = if e.outgoing_bandwidth == 0 {
+        blenet.wire.MAXIMUM_WINDOW_SIZE
+    } else {
+        window_from_bandwidth(e.outgoing_bandwidth)
+    }
+    e.peers[slot].window_size = clamp_u32(raw_win, blenet.wire.MINIMUM_WINDOW_SIZE, blenet.wire.MAXIMUM_WINDOW_SIZE)
+
+    let command = blenet.wire.Command {
+        header: blenet.wire.CommandHeader {
+            command: blenet.wire.COMMAND_CONNECT,
+            acknowledge: true,
+            unsequenced: false,
+            channel_id: blenet.wire.SYSTEM_CHANNEL,
+            reliable_sequence_number: 0,
+        },
+        body: .Connect(blenet.wire.Connect {
+            outgoing_peer_id: e.peers[slot].incoming_peer_id,
+            incoming_session_id: e.peers[slot].incoming_session_id,
+            outgoing_session_id: e.peers[slot].outgoing_session_id,
+            mtu: e.peers[slot].mtu,
+            window_size: e.peers[slot].window_size,
+            channel_count: ch_count.to_u32(),
+            incoming_bandwidth: e.incoming_bandwidth,
+            outgoing_bandwidth: e.outgoing_bandwidth,
+            packet_throttle_interval: e.peers[slot].packet_throttle_interval,
+            packet_throttle_acceleration: e.peers[slot].packet_throttle_acceleration,
+            packet_throttle_deceleration: e.peers[slot].packet_throttle_deceleration,
+            connect_id,
+            data,
+        }),
+    }
+    let _ = queue_outgoing_command(mut e, slot, command, NIL, 0, 0)
+    peer_id_of(e, slot)
+}
+
+/// Port of enet_protocol_handle_connect (protocol.c).
+priv fn handle_connect(mut e: Engine, remote: std.sys.SocketAddr, command: blenet.wire.Command) -> Option<u64> {
+    let .Connect(c) = command.body else { return .None }
+    let channel_count = c.channel_count.to_u64()
+    if channel_count < blenet.wire.MINIMUM_CHANNEL_COUNT.to_u64() ||
+       channel_count > blenet.wire.MAXIMUM_CHANNEL_COUNT.to_u64() {
+        return .None
+    }
+
+    let free_slot: Option<u64> = .None
+    let duplicate_peers: u64 = 0
+    let remote_ip = remote.ip()
+    let remote_port = remote.port()
+    for i in 0..e.peers.len() {
+        let p = e.peers[i]
+        if p.state == .Disconnected {
+            if free_slot.is_none() { free_slot = .Some(i) }
+        } else if p.state != .Connecting && p.address.ip() == remote_ip {
+            if p.address.port() == remote_port && p.connect_id == c.connect_id {
+                return .None
+            }
+            duplicate_peers += 1
+        }
+    }
+
+    let .Some(slot) = free_slot else { return .None }
+    if duplicate_peers >= e.duplicate_peers { return .None }
+
+    if channel_count > e.channel_limit { channel_count = e.channel_limit }
+    e.peers[slot].channels = Vec.filled(channel_count, Channel {})
+    e.peers[slot].state = .AcknowledgingConnect
+    e.peers[slot].connect_id = c.connect_id
+    e.peers[slot].address = remote
+    e.peers[slot].mtu = e.mtu
+    e.peers[slot].outgoing_peer_id = c.outgoing_peer_id
+    e.peers[slot].incoming_bandwidth = c.incoming_bandwidth
+    e.peers[slot].outgoing_bandwidth = c.outgoing_bandwidth
+    e.peers[slot].packet_throttle_interval = c.packet_throttle_interval
+    e.peers[slot].packet_throttle_acceleration = c.packet_throttle_acceleration
+    e.peers[slot].packet_throttle_deceleration = c.packet_throttle_deceleration
+    e.peers[slot].event_data = c.data
+
+    // Rotate session IDs in u32 so a fresh slot holding 0xFF does not trap.
+    let prev_out = e.peers[slot].outgoing_session_id.to_u32()
+    let in_sess = if c.incoming_session_id == 0xFF { prev_out } else { c.incoming_session_id.to_u32() }
+    in_sess = (in_sess + 1) & 3
+    if in_sess == prev_out { in_sess = (in_sess + 1) & 3 }
+    e.peers[slot].outgoing_session_id = in_sess.to_u8()
+
+    let prev_in = e.peers[slot].incoming_session_id.to_u32()
+    let out_sess = if c.outgoing_session_id == 0xFF { prev_in } else { c.outgoing_session_id.to_u32() }
+    out_sess = (out_sess + 1) & 3
+    if out_sess == prev_in { out_sess = (out_sess + 1) & 3 }
+    e.peers[slot].incoming_session_id = out_sess.to_u8()
+
+    let mtu = clamp_u32(c.mtu, blenet.wire.MINIMUM_MTU, blenet.wire.MAXIMUM_MTU)
+    if mtu < e.peers[slot].mtu { e.peers[slot].mtu = mtu }
+
+    let host_out = e.outgoing_bandwidth
+    let peer_in = e.peers[slot].incoming_bandwidth
+    let peer_win = if host_out == 0 && peer_in == 0 {
+        blenet.wire.MAXIMUM_WINDOW_SIZE
+    } else if host_out == 0 || peer_in == 0 {
+        window_from_bandwidth(if host_out > peer_in { host_out } else { peer_in })
+    } else {
+        window_from_bandwidth(if host_out < peer_in { host_out } else { peer_in })
+    }
+    e.peers[slot].window_size = clamp_u32(peer_win, blenet.wire.MINIMUM_WINDOW_SIZE, blenet.wire.MAXIMUM_WINDOW_SIZE)
+
+    let verify_win = if e.incoming_bandwidth == 0 {
+        blenet.wire.MAXIMUM_WINDOW_SIZE
+    } else {
+        window_from_bandwidth(e.incoming_bandwidth)
+    }
+    if verify_win > c.window_size { verify_win = c.window_size }
+    verify_win = clamp_u32(verify_win, blenet.wire.MINIMUM_WINDOW_SIZE, blenet.wire.MAXIMUM_WINDOW_SIZE)
+
+    let verify = blenet.wire.Command {
+        header: blenet.wire.CommandHeader {
+            command: blenet.wire.COMMAND_VERIFY_CONNECT,
+            acknowledge: true,
+            unsequenced: false,
+            channel_id: blenet.wire.SYSTEM_CHANNEL,
+            reliable_sequence_number: 0,
+        },
+        body: .VerifyConnect(blenet.wire.Connect {
+            outgoing_peer_id: e.peers[slot].incoming_peer_id,
+            incoming_session_id: in_sess.to_u8(),
+            outgoing_session_id: out_sess.to_u8(),
+            mtu: e.peers[slot].mtu,
+            window_size: verify_win,
+            channel_count: channel_count.to_u32(),
+            incoming_bandwidth: e.incoming_bandwidth,
+            outgoing_bandwidth: e.outgoing_bandwidth,
+            packet_throttle_interval: e.peers[slot].packet_throttle_interval,
+            packet_throttle_acceleration: e.peers[slot].packet_throttle_acceleration,
+            packet_throttle_deceleration: e.peers[slot].packet_throttle_deceleration,
+            connect_id: e.peers[slot].connect_id,
+            data: 0,
+        }),
+    }
+    let _ = queue_outgoing_command(mut e, slot, verify, NIL, 0, 0)
+    .Some(slot)
+}
+
+/// Port of enet_protocol_handle_verify_connect (protocol.c).
+priv fn handle_verify_connect(
+    mut e: Engine,
+    slot: u64,
+    immediate: bool,
+    command: blenet.wire.Command,
+) -> Handled {
+    let .VerifyConnect(c) = command.body else { return .Stop }
+    if e.peers[slot].state != .Connecting { return .Continue }
+
+    let channel_count = c.channel_count.to_u64()
+    if channel_count < blenet.wire.MINIMUM_CHANNEL_COUNT.to_u64() ||
+       channel_count > blenet.wire.MAXIMUM_CHANNEL_COUNT.to_u64() ||
+       c.packet_throttle_interval != e.peers[slot].packet_throttle_interval ||
+       c.packet_throttle_acceleration != e.peers[slot].packet_throttle_acceleration ||
+       c.packet_throttle_deceleration != e.peers[slot].packet_throttle_deceleration ||
+       c.connect_id != e.peers[slot].connect_id {
+        e.peers[slot].event_data = 0
+        dispatch_state(mut e, slot, .Zombie)
+        return .Stop
+    }
+
+    let _ = remove_sent_reliable_command(mut e, slot, 1, blenet.wire.SYSTEM_CHANNEL)
+
+    if channel_count < e.peers[slot].channels.len() {
+        e.peers[slot].channels.truncate(channel_count)
+    }
+
+    e.peers[slot].outgoing_peer_id = c.outgoing_peer_id
+    e.peers[slot].incoming_session_id = c.incoming_session_id
+    e.peers[slot].outgoing_session_id = c.outgoing_session_id
+
+    let mtu = clamp_u32(c.mtu, blenet.wire.MINIMUM_MTU, blenet.wire.MAXIMUM_MTU)
+    if mtu < e.peers[slot].mtu { e.peers[slot].mtu = mtu }
+
+    let win = clamp_u32(c.window_size, blenet.wire.MINIMUM_WINDOW_SIZE, blenet.wire.MAXIMUM_WINDOW_SIZE)
+    if win < e.peers[slot].window_size { e.peers[slot].window_size = win }
+
+    e.peers[slot].incoming_bandwidth = c.incoming_bandwidth
+    e.peers[slot].outgoing_bandwidth = c.outgoing_bandwidth
+
+    notify_connect(mut e, slot, immediate)
+    .Continue
+}

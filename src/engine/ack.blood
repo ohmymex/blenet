@@ -1,0 +1,93 @@
+namespace blenet
+
+@derive(Copy, Eq, Show)
+priv enum OutgoingListKind {
+    Sent
+    Outgoing
+    OutgoingSendReliable
+}
+
+/// Port of enet_protocol_find_sent_reliable_command (protocol.c).
+priv fn find_sent_reliable_command(e: Engine, list: List, seq: u16, channel: u8) -> u32 {
+    let cur = list_begin(list)
+    while cur != NIL {
+        let cmd = e.outgoing[cur.to_u64()]
+        if cmd.command.header.acknowledge {
+            if cmd.send_attempts < 1 { break }
+            if cmd.reliable_sequence_number == seq && cmd.command.header.channel_id == channel {
+                return cur
+            }
+        }
+        cur = list_next(e.outgoing_links, list, cur)
+    }
+    NIL
+}
+
+/// Port of enet_protocol_remove_sent_reliable_command (protocol.c).
+@overflow(wrap)
+priv fn remove_sent_reliable_command(mut e: Engine, slot: u64, seq: u16, channel: u8) -> u8 {
+    let outgoing = NIL
+    let was_sent = true
+    let source = OutgoingListKind.Sent
+
+    let cur = list_begin(e.peers[slot].sent_reliable_commands)
+    while cur != NIL {
+        let cmd = e.outgoing[cur.to_u64()]
+        if cmd.reliable_sequence_number == seq && cmd.command.header.channel_id == channel {
+            outgoing = cur
+            break
+        }
+        cur = list_next(e.outgoing_links, e.peers[slot].sent_reliable_commands, cur)
+    }
+
+    if outgoing == NIL {
+        was_sent = false
+        outgoing = find_sent_reliable_command(e, e.peers[slot].outgoing_commands, seq, channel)
+        if outgoing != NIL {
+            source = .Outgoing
+        } else {
+            outgoing = find_sent_reliable_command(e, e.peers[slot].outgoing_send_reliable_commands, seq, channel)
+            source = .OutgoingSendReliable
+        }
+    }
+
+    if outgoing == NIL { return 0 }
+
+    let ch = channel.to_u64()
+    if ch < e.peers[slot].channels.len() {
+        let window = (seq / RELIABLE_WINDOW_SIZE).to_u64()
+        if e.peers[slot].channels[ch].reliable_windows[window] > 0 {
+            e.peers[slot].channels[ch].reliable_windows[window] -= 1
+            if e.peers[slot].channels[ch].reliable_windows[window] == 0 {
+                let mask: u16 = 1u16 << window.to_u16()
+                e.peers[slot].channels[ch].used_reliable_windows &= mask ^ 0xFFFFu16
+            }
+        }
+    }
+
+    let i = outgoing.to_u64()
+    let command_number = e.outgoing[i].command.header.command & blenet.wire.COMMAND_MASK
+
+    match source {
+        .Sent => list_remove(mut e.outgoing_links, mut e.peers[slot].sent_reliable_commands, outgoing),
+        .Outgoing => list_remove(mut e.outgoing_links, mut e.peers[slot].outgoing_commands, outgoing),
+        .OutgoingSendReliable => list_remove(mut e.outgoing_links, mut e.peers[slot].outgoing_send_reliable_commands, outgoing),
+    }
+
+    let packet = e.outgoing[i].packet
+    if packet != NIL {
+        if was_sent {
+            e.peers[slot].reliable_data_in_transit -= e.outgoing[i].fragment_length.to_u32()
+        }
+        packet_release(mut e, packet)
+    }
+
+    outgoing_free(mut e, outgoing)
+
+    if !list_is_empty(e.peers[slot].sent_reliable_commands) {
+        let front = list_begin(e.peers[slot].sent_reliable_commands).to_u64()
+        e.peers[slot].next_timeout = e.outgoing[front].sent_time + e.outgoing[front].round_trip_timeout
+    }
+
+    command_number
+}

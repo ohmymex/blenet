@@ -1,0 +1,141 @@
+namespace blenet
+
+priv fn ip_addr(a: u8, b: u8, c: u8, d: u8, port: u16) -> std.sys.SocketAddr {
+    std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([a, b, c, d]), port)
+}
+
+test "session ids rotate on slot reuse" {
+    let e = Engine.new(Config { peer_count: 1, instance_tag: 1 })?
+    let c1 = connect_command(0, 0xFF, 0xFF, 1392, 65536, 2, 0, 0, 0x11111111, 0)
+    e.receive(100, fixture_addr(9000), fixture_datagram(0x0FFF, 0, .Some(100), [c1], [[]]))
+    assert e.peers[0].state == .AcknowledgingConnect
+    assert e.peers[0].outgoing_session_id == 0
+    assert e.peers[0].incoming_session_id == 0
+
+    peer_reset(mut e, 0)
+    let c2 = connect_command(0, 0, 0, 1392, 65536, 2, 0, 0, 0x22222222, 0)
+    e.receive(101, fixture_addr(9000), fixture_datagram(0x0FFF, 0, .Some(101), [c2], [[]]))
+    assert e.peers[0].outgoing_session_id == 1
+    assert e.peers[0].incoming_session_id == 1
+
+    peer_reset(mut e, 0)
+    e.peers[0].outgoing_session_id = 2
+    let c3 = connect_command(0, 1, 0, 1392, 65536, 2, 0, 0, 0x33333333, 0)
+    e.receive(102, fixture_addr(9000), fixture_datagram(0x0FFF, 0, .Some(102), [c3], [[]]))
+    assert e.peers[0].outgoing_session_id == 3
+}
+
+test "duplicate peers are capped" {
+    let e = Engine.new(Config { peer_count: 4, duplicate_peers: 2, instance_tag: 1 })?
+    let c1 = connect_command(0, 0xFF, 0xFF, 1392, 65536, 2, 0, 0, 0x11, 0)
+    let c2 = connect_command(0, 0xFF, 0xFF, 1392, 65536, 2, 0, 0, 0x22, 0)
+    let c3 = connect_command(0, 0xFF, 0xFF, 1392, 65536, 2, 0, 0, 0x33, 0)
+    let c4 = connect_command(0, 0xFF, 0xFF, 1392, 65536, 2, 0, 0, 0x44, 0)
+
+    e.receive(100, ip_addr(10, 0, 0, 1, 9001), fixture_datagram(0x0FFF, 0, .Some(100), [c1], [[]]))
+    // Duplicate port + connect_id must not consume a slot.
+    e.receive(101, ip_addr(10, 0, 0, 1, 9001), fixture_datagram(0x0FFF, 0, .Some(101), [c1], [[]]))
+    e.receive(102, ip_addr(10, 0, 0, 1, 9002), fixture_datagram(0x0FFF, 0, .Some(102), [c2], [[]]))
+    e.receive(103, ip_addr(10, 0, 0, 1, 9003), fixture_datagram(0x0FFF, 0, .Some(103), [c3], [[]]))
+    e.receive(104, ip_addr(10, 0, 0, 2, 9004), fixture_datagram(0x0FFF, 0, .Some(104), [c4], [[]]))
+
+    assert e.peers[0].state == .AcknowledgingConnect
+    assert e.peers[1].state == .AcknowledgingConnect
+    assert e.peers[2].state == .AcknowledgingConnect
+    assert e.peers[2].address == ip_addr(10, 0, 0, 2, 9004)
+    assert e.peers[3].state == .Disconnected
+}
+
+test "connect validates and clamps channels" {
+    let e = Engine.new(Config { peer_count: 2, channel_limit: 4, instance_tag: 1 })?
+    let zero = connect_command(0, 0xFF, 0xFF, 1392, 65536, 0, 0, 0, 1, 0)
+    let big = connect_command(0, 0xFF, 0xFF, 1392, 65536, 256, 0, 0, 2, 0)
+    let eight = connect_command(0, 0xFF, 0xFF, 1392, 65536, 8, 0, 0, 3, 0)
+
+    e.receive(100, fixture_addr(9000), fixture_datagram(0x0FFF, 0, .Some(100), [zero], [[]]))
+    e.receive(101, fixture_addr(9000), fixture_datagram(0x0FFF, 0, .Some(101), [big], [[]]))
+    assert e.peers[0].state == .Disconnected
+
+    e.receive(102, fixture_addr(9000), fixture_datagram(0x0FFF, 0, .Some(102), [eight], [[]]))
+    assert e.peers[0].state == .AcknowledgingConnect
+    assert e.peers[0].channels.len() == 4
+    let idx = list_begin(e.peers[0].outgoing_commands)
+    assert idx != NIL
+    if e.outgoing[idx.to_u64()].command.body is .VerifyConnect(v) {
+        assert v.channel_count == 4
+    } else {
+        assert false
+    }
+}
+
+test "mtu and window are negotiated like handle_connect" {
+    let e0 = Engine.new(Config { peer_count: 2, instance_tag: 1 })?
+    let small_mtu = connect_command(0, 0xFF, 0xFF, 500, 65536, 1, 0, 0, 1, 0)
+    let huge_mtu = connect_command(0, 0xFF, 0xFF, 9000, 65536, 1, 0, 0, 2, 0)
+    e0.receive(100, fixture_addr(9000), fixture_datagram(0x0FFF, 0, .Some(100), [small_mtu], [[]]))
+    e0.receive(101, fixture_addr(9001), fixture_datagram(0x0FFF, 0, .Some(101), [huge_mtu], [[]]))
+    assert e0.peers[0].mtu == 576
+    assert e0.peers[1].mtu == 1392
+    assert e0.peers[0].window_size == 65536
+
+    let e1 = Engine.new(Config { peer_count: 2, instance_tag: 2, outgoing_bandwidth: 131072, incoming_bandwidth: 200000 })?
+    let c_in0 = connect_command(0, 0xFF, 0xFF, 1392, 65536, 1, 0, 0, 3, 0)
+    let c_in64k = connect_command(0, 0xFF, 0xFF, 1392, 65536, 1, 65536, 0, 4, 0)
+    e1.receive(100, fixture_addr(9002), fixture_datagram(0x0FFF, 0, .Some(100), [c_in0], [[]]))
+    e1.receive(101, fixture_addr(9003), fixture_datagram(0x0FFF, 0, .Some(101), [c_in64k], [[]]))
+    assert e1.peers[0].window_size == 8192
+    assert e1.peers[1].window_size == 4096
+
+    let idx = list_begin(e1.peers[0].outgoing_commands)
+    assert idx != NIL
+    if e1.outgoing[idx.to_u64()].command.body is .VerifyConnect(v) {
+        assert v.window_size == 12288
+    } else {
+        assert false
+    }
+}
+
+test "bad verify ends the attempt as remote" {
+    let e1 = Engine.new(Config { peer_count: 1, instance_tag: 1 })?
+    let _ = e1.connect(100, fixture_addr(9000), 2, 0, 0xAABBCCDD)?
+    let bad_id = verify_command(0, 0, 0, 1392, 65536, 2, 0, 0, 5000, 2, 2, 0x11111111)
+    e1.receive(101, fixture_addr(9000), fixture_datagram(0, 0, .Some(101), [bad_id], [[]]))
+    assert e1.peers[0].state == .Zombie
+    assert e1.poll_event() is .Some(.Disconnected { data: 0, reason: .Remote, .. })
+
+    let e2 = Engine.new(Config { peer_count: 1, instance_tag: 2 })?
+    let _ = e2.connect(100, fixture_addr(9000), 2, 0, 0xAABBCCDD)?
+    let bad_throttle = verify_command(0, 0, 0, 1392, 65536, 2, 0, 0, 6000, 2, 2, 0xAABBCCDD)
+    e2.receive(101, fixture_addr(9000), fixture_datagram(0, 0, .Some(101), [bad_throttle], [[]]))
+    assert e2.peers[0].state == .Zombie
+    assert e2.poll_event() is .Some(.Disconnected { data: 0, reason: .Remote, .. })
+}
+
+test "verify removes the connect command" {
+    let e = Engine.new(Config { peer_count: 1, instance_tag: 1 })?
+    let _ = e.connect(100, fixture_addr(9000), 2, 0, 0xAABBCCDD)?
+    let connect_idx = list_begin(e.peers[0].outgoing_commands)
+    assert connect_idx != NIL
+    // Simulate Task 4 having moved CONNECT to sent_reliable_commands.
+    list_remove(mut e.outgoing_links, mut e.peers[0].outgoing_commands, connect_idx)
+    list_insert_before(mut e.outgoing_links, mut e.peers[0].sent_reliable_commands, NIL, connect_idx)
+    e.outgoing[connect_idx.to_u64()].send_attempts = 1
+
+    let ok_v = verify_command(0, 0, 0, 1392, 65536, 2, 0, 0, 5000, 2, 2, 0xAABBCCDD)
+    e.receive(101, fixture_addr(9000), fixture_datagram(0, 0, .Some(101), [ok_v], [[]]))
+    assert list_is_empty(e.peers[0].sent_reliable_commands)
+    assert e.poll_event() is .Some(.Connected { data: 0, .. })
+}
+
+test "connect picks the first free slot" {
+    let e = Engine.new(Config { peer_count: 2, instance_tag: 1, outgoing_bandwidth: 200000 })?
+    let id0 = e.connect(100, fixture_addr(9000), 0, 42, 0x1111)?
+    assert id0.index() == 0
+    assert e.peers[0].state == .Connecting
+    assert e.peers[0].channels.len() == 1
+    assert e.peers[0].window_size == 12288
+
+    let id1 = e.connect(100, fixture_addr(9001), 2, 99, 0x2222)?
+    assert id1.index() == 1
+    assert (try e.connect(100, fixture_addr(9002), 2, 0, 0x3333)).err() == .Some(Error.NoFreePeer)
+}

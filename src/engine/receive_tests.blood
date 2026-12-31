@@ -1,0 +1,332 @@
+namespace blenet
+
+priv fn ping_command(seq: u16) -> blenet.wire.Command {
+    blenet.wire.Command {
+        header: blenet.wire.CommandHeader {
+            command: blenet.wire.COMMAND_PING,
+            acknowledge: true,
+            unsequenced: false,
+            channel_id: blenet.wire.SYSTEM_CHANNEL,
+            reliable_sequence_number: seq,
+        },
+        body: .Ping,
+    }
+}
+
+priv fn connect_command(
+    peer_id: u16,
+    in_sess: u8,
+    out_sess: u8,
+    mtu: u32,
+    window_size: u32,
+    channel_count: u32,
+    in_bw: u32,
+    out_bw: u32,
+    connect_id: u32,
+    data: u32,
+) -> blenet.wire.Command {
+    blenet.wire.Command {
+        header: blenet.wire.CommandHeader {
+            command: blenet.wire.COMMAND_CONNECT,
+            acknowledge: true,
+            unsequenced: false,
+            channel_id: blenet.wire.SYSTEM_CHANNEL,
+            reliable_sequence_number: 1,
+        },
+        body: .Connect(blenet.wire.Connect {
+            outgoing_peer_id: peer_id,
+            incoming_session_id: in_sess,
+            outgoing_session_id: out_sess,
+            mtu,
+            window_size,
+            channel_count,
+            incoming_bandwidth: in_bw,
+            outgoing_bandwidth: out_bw,
+            packet_throttle_interval: 5000,
+            packet_throttle_acceleration: 2,
+            packet_throttle_deceleration: 2,
+            connect_id,
+            data,
+        }),
+    }
+}
+
+priv fn verify_command(
+    peer_id: u16,
+    in_sess: u8,
+    out_sess: u8,
+    mtu: u32,
+    window_size: u32,
+    channel_count: u32,
+    in_bw: u32,
+    out_bw: u32,
+    interval: u32,
+    accel: u32,
+    decel: u32,
+    connect_id: u32,
+) -> blenet.wire.Command {
+    blenet.wire.Command {
+        header: blenet.wire.CommandHeader {
+            command: blenet.wire.COMMAND_VERIFY_CONNECT,
+            acknowledge: true,
+            unsequenced: false,
+            channel_id: blenet.wire.SYSTEM_CHANNEL,
+            reliable_sequence_number: 1,
+        },
+        body: .VerifyConnect(blenet.wire.Connect {
+            outgoing_peer_id: peer_id,
+            incoming_session_id: in_sess,
+            outgoing_session_id: out_sess,
+            mtu,
+            window_size,
+            channel_count,
+            incoming_bandwidth: in_bw,
+            outgoing_bandwidth: out_bw,
+            packet_throttle_interval: interval,
+            packet_throttle_acceleration: accel,
+            packet_throttle_deceleration: decel,
+            connect_id,
+            data: 0,
+        }),
+    }
+}
+
+priv fn crc_datagram(
+    peer_id: u16,
+    session: u8,
+    sent_time: Option<u16>,
+    seed: u32,
+    commands: Vec<blenet.wire.Command>,
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    blenet.wire.write_header(mut out, blenet.wire.Header { peer_id, session, sent_time, compressed: false })
+    let crc_offset = out.len()
+    out.push_u32_le(seed)
+    for i in 0..commands.len() {
+        assert (try blenet.wire.write_command(mut out, commands[i], [])).is_ok()
+    }
+    let crc = blenet.crc32(out.view_of())
+    out.put_u32_be(crc_offset, crc)
+    out.into_vec()
+}
+
+priv fn fake_inflate_too_big(_input: [u8], limit: u64, mut out: std.bytes.Bytes) -> u64 {
+    for _ in 0..(limit + 1) {
+        out.push_byte(0u8)
+    }
+    limit + 1
+}
+
+priv fn fake_deflate_unused(_input: [u8], _limit: u64, mut _out: std.bytes.Bytes) -> u64 { 0 }
+
+priv fn intercept_drop(_remote: std.sys.SocketAddr, mut _buf: std.bytes.Bytes) -> Verdict { .Drop }
+priv fn intercept_emit(_remote: std.sys.SocketAddr, mut _buf: std.bytes.Bytes) -> Verdict { .Emit }
+priv fn intercept_pass(_remote: std.sys.SocketAddr, mut _buf: std.bytes.Bytes) -> Verdict { .Pass }
+
+priv fn intercept_rewrite_connect(_remote: std.sys.SocketAddr, mut buf: std.bytes.Bytes) -> Verdict {
+    buf.clear()
+    let cmd = connect_command(0, 0xFF, 0xFF, 1392, 65536, 2, 0, 0, 0x11223344, 77)
+    let dg = fixture_datagram(0x0FFF, 0, .Some(100), [cmd], [[]])
+    buf.push_bytes(dg)
+    .Rewritten
+}
+
+priv fn intercept_grow_big(_remote: std.sys.SocketAddr, mut buf: std.bytes.Bytes) -> Verdict {
+    buf.clear()
+    for i in 0..10000 {
+        buf.push_byte((i & 0xFF).to_u8())
+    }
+    .Rewritten
+}
+
+test "ack flag without sent time is not acknowledged" {
+    let e = Engine.new(Config { peer_count: 1, instance_tag: 1 })?
+    let _ = fixture_connect(mut e, 0, fixture_addr(9000), 1, 0)
+    let ping1 = ping_command(2)
+    let ping2 = ping_command(3)
+    e.receive(2000, fixture_addr(9000), fixture_datagram(0, 0, .None, [ping1, ping2], [[], []]))
+    assert e.peers[0].acknowledgements.len() == 0
+    e.receive(2001, fixture_addr(9000), fixture_datagram(0, 0, .Some(2001), [ping1, ping2], [[], []]))
+    assert e.peers[0].acknowledgements.len() == 2
+}
+
+test "datagrams from another address or session are ignored" {
+    let e = Engine.new(Config { peer_count: 1, instance_tag: 1 })?
+    let _ = fixture_connect(mut e, 0, fixture_addr(9000), 1, 0)
+    e.receive(2000, fixture_addr(9001), fixture_datagram(0, 0, .Some(2000), [ping_command(2)], [[]]))
+    e.receive(2000, fixture_addr(9000), fixture_datagram(0, 1, .Some(2000), [ping_command(2)], [[]]))
+    assert e.peers[0].acknowledgements.len() == 0
+    assert e.peers[0].address == fixture_addr(9000)
+}
+
+test "short and malformed datagrams change nothing but stats" {
+    let e = Engine.new(Config { peer_count: 1, instance_tag: 1 })?
+    let _ = fixture_connect(mut e, 0, fixture_addr(9000), 1, 0)
+    e.receive(100, fixture_addr(9000), [])
+    e.receive(101, fixture_addr(9000), [0x00u8])
+    e.receive(102, fixture_addr(9000), [0x80u8, 0x00u8, 0x01u8])
+    let oversize: Vec<u8> = Vec.filled(4097, 0u8)
+    e.receive(103, fixture_addr(9000), oversize)
+    let st = e.stats()
+    assert st.received_datagrams == 4
+    assert st.received_bytes == 4101
+    assert e.peers[0].acknowledgements.len() == 0
+    assert e.peers[0].incoming_data_total == 0
+}
+
+test "unknown peer ids and non-connect commands from 0x0FFF are ignored" {
+    let e = Engine.new(Config { peer_count: 2, instance_tag: 1 })?
+    e.receive(100, fixture_addr(9000), fixture_datagram(2, 0, .Some(100), [ping_command(1)], [[]]))
+    e.receive(101, fixture_addr(9000), fixture_datagram(0x0FFF, 0, .Some(101), [ping_command(1)], [[]]))
+    assert e.peers[0].state == .Disconnected
+    assert e.peers[1].state == .Disconnected
+}
+
+test "compressed datagram without a compressor is ignored" {
+    let e = Engine.new(Config { peer_count: 1, instance_tag: 1 })?
+    let _ = fixture_connect(mut e, 0, fixture_addr(9000), 1, 0)
+    let out = std.bytes.Bytes.new()
+    blenet.wire.write_header(mut out, blenet.wire.Header { peer_id: 0, session: 0, sent_time: .Some(100), compressed: true })
+    assert (try blenet.wire.write_command(mut out, ping_command(2), [])).is_ok()
+    e.receive(100, fixture_addr(9000), out.view_of())
+    assert e.peers[0].acknowledgements.len() == 0
+}
+
+test "crc32 mismatch is ignored, seed is connect_id or 0" {
+    let e = Engine.new(Config { peer_count: 2, instance_tag: 1, checksum: .Crc32 })?
+    let _ = fixture_connect(mut e, 0, fixture_addr(9000), 1, 0xAABBCCDD)
+
+    let bad = crc_datagram(0, 0, .Some(100), 0x11111111, [ping_command(2)])
+    e.receive(100, fixture_addr(9000), bad)
+    assert e.peers[0].acknowledgements.len() == 0
+
+    let good = crc_datagram(0, 0, .Some(101), 0xAABBCCDD, [ping_command(2)])
+    e.receive(101, fixture_addr(9000), good)
+    assert e.peers[0].acknowledgements.len() == 1
+
+    let bad_connect = crc_datagram(
+        0x0FFF, 0, .Some(102), 1,
+        [connect_command(0, 0xFF, 0xFF, 1392, 65536, 2, 0, 0, 0x55667788, 0)],
+    )
+    e.receive(102, fixture_addr(9001), bad_connect)
+    assert e.peers[1].state == .Disconnected
+
+    let good_connect = crc_datagram(
+        0x0FFF, 0, .Some(103), 0,
+        [connect_command(0, 0xFF, 0xFF, 1392, 65536, 2, 0, 0, 0x55667788, 0)],
+    )
+    e.receive(103, fixture_addr(9001), good_connect)
+    assert e.peers[1].state == .AcknowledgingConnect
+}
+
+test "custom decompress past the mtu drops the datagram" {
+    let comp = Compressor.Custom { compress: fake_deflate_unused, decompress: fake_inflate_too_big }
+    let e = Engine.new(Config { peer_count: 1, instance_tag: 1, compressor: comp })?
+    let _ = fixture_connect(mut e, 0, fixture_addr(9000), 1, 0)
+    let out = std.bytes.Bytes.new()
+    blenet.wire.write_header(mut out, blenet.wire.Header { peer_id: 0, session: 0, sent_time: .Some(100), compressed: true })
+    out.push_byte(1u8)
+    e.receive(100, fixture_addr(9000), out.view_of())
+    assert e.peers[0].acknowledgements.len() == 0
+    assert e.peers[0].incoming_data_total == 0
+}
+
+test "acks follow the peer state" {
+    let v = verify_command(0, 0, 0, 1392, 65536, 1, 0, 0, 5000, 2, 2, 0x11223344)
+    let dg = fixture_datagram(0, 0, .Some(200), [v], [[]])
+
+    let e = Engine.new(Config { peer_count: 4, instance_tag: 1 })?
+    let _ = fixture_connect(mut e, 0, fixture_addr(9000), 1, 0)
+    e.peers[0].state = .AcknowledgingConnect
+    e.receive(200, fixture_addr(9000), dg)
+    assert e.peers[0].acknowledgements.len() == 0
+
+    let _ = fixture_connect(mut e, 1, fixture_addr(9001), 1, 0)
+    e.peers[1].state = .Disconnecting
+    e.receive(200, fixture_addr(9001), fixture_datagram(1, 0, .Some(200), [v], [[]]))
+    assert e.peers[1].acknowledgements.len() == 0
+
+    let _ = fixture_connect(mut e, 2, fixture_addr(9002), 1, 0)
+    e.peers[2].state = .AcknowledgingDisconnect
+    e.receive(200, fixture_addr(9002), fixture_datagram(2, 0, .Some(200), [v], [[]]))
+    assert e.peers[2].acknowledgements.len() == 0
+
+    let _ = fixture_connect(mut e, 3, fixture_addr(9003), 1, 0)
+    e.receive(200, fixture_addr(9003), fixture_datagram(3, 0, .Some(200), [v], [[]]))
+    assert e.peers[3].acknowledgements.len() == 1
+
+    e.peers[3].state = .Zombie
+    e.peers[3].incoming_data_total = 0
+    e.receive(201, fixture_addr(9003), fixture_datagram(3, 0, .Some(201), [v], [[]]))
+    assert e.peers[3].acknowledgements.len() == 1
+    assert e.peers[3].incoming_data_total == 0
+}
+
+priv fn reliable_header(ch: u8, seq: u16) -> blenet.wire.CommandHeader {
+    blenet.wire.CommandHeader {
+        command: blenet.wire.COMMAND_SEND_RELIABLE,
+        acknowledge: true,
+        unsequenced: false,
+        channel_id: ch,
+        reliable_sequence_number: seq,
+    }
+}
+
+test "ack window refuses only windows +7 and +8" {
+    let e = Engine.new(Config { peer_count: 1, instance_tag: 1 })?
+    let _ = fixture_connect(mut e, 0, fixture_addr(9000), 1, 0)
+    e.peers[0].channels[0].incoming_reliable_sequence_number = 0
+    let before = e.peers[0].outgoing_data_total
+
+    assert !queue_acknowledgement(mut e, 0, reliable_header(0, 28672), 10)
+    assert !queue_acknowledgement(mut e, 0, reliable_header(0, 32768), 10)
+    assert queue_acknowledgement(mut e, 0, reliable_header(0, 24581), 10)
+    assert queue_acknowledgement(mut e, 0, reliable_header(0, 36864), 10)
+    assert queue_acknowledgement(mut e, 0, reliable_header(0xFF, 28672), 10)
+    assert e.peers[0].acknowledgements.len() == 3
+    assert e.peers[0].outgoing_data_total == before + 24
+}
+
+test "intercept verdicts" {
+    let dg = fixture_datagram(0, 0, .Some(100), [ping_command(2)], [[]])
+
+    let edrop = Engine.new(Config { peer_count: 1, instance_tag: 1, intercept: .Some(intercept_drop) })?
+    let _ = fixture_connect(mut edrop, 0, fixture_addr(9000), 1, 0)
+    edrop.receive(100, fixture_addr(9000), dg)
+    assert edrop.stats().received_datagrams == 1
+    assert edrop.peers[0].acknowledgements.len() == 0
+
+    let eemit = Engine.new(Config { peer_count: 1, instance_tag: 1, intercept: .Some(intercept_emit) })?
+    let _ = fixture_connect(mut eemit, 0, fixture_addr(9000), 1, 0)
+    eemit.receive(100, fixture_addr(9000), dg)
+    assert eemit.stats().received_datagrams == 1
+    assert eemit.peers[0].acknowledgements.len() == 0
+    assert eemit.poll_event() is .Some(.Intercepted { .. })
+
+    let erew = Engine.new(Config { peer_count: 1, instance_tag: 2, intercept: .Some(intercept_rewrite_connect) })?
+    erew.receive(100, fixture_addr(9001), [1u8, 2u8])
+    assert erew.stats().received_datagrams == 1
+    assert erew.stats().received_bytes == 2
+    assert erew.peers[0].state == .AcknowledgingConnect
+
+    let epass = Engine.new(Config { peer_count: 1, instance_tag: 3, intercept: .Some(intercept_pass) })?
+    let _ = fixture_connect(mut epass, 0, fixture_addr(9000), 1, 0)
+    epass.receive(100, fixture_addr(9000), dg)
+    assert epass.peers[0].acknowledgements.len() == 1
+
+    let ebig = Engine.new(Config { peer_count: 1, instance_tag: 4, intercept: .Some(intercept_grow_big) })?
+    let _ = fixture_connect(mut ebig, 0, fixture_addr(9000), 1, 0)
+    ebig.receive(100, fixture_addr(9000), dg)
+    assert ebig.peers[0].acknowledgements.len() == 0
+}
+
+test "intercept events respect event_quota" {
+    let e = Engine.new(Config { peer_count: 1, instance_tag: 1, event_quota: 2, intercept: .Some(intercept_emit) })?
+    for _ in 0..5 {
+        e.receive(100, fixture_addr(9000), [1u8])
+    }
+    assert e.stats().dropped_events == 3
+    assert e.poll_event() is .Some(.Intercepted { .. })
+    assert e.poll_event() is .Some(.Intercepted { .. })
+    assert e.poll_event().is_none()
+}

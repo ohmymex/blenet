@@ -61,5 +61,14 @@ blenet follows `lsalzman/enet` commit `5aa1b68` (2026-12-21, version 1.3.18 plus
 | `enet_protocol_dispatch_incoming_commands` | `protocol.c` | `blenet.dispatch_incoming_commands` | `src/engine/state.blood` |
 | `enet_peer_send` | `peer.c` | `blenet.peer_send` | `src/engine/send.blood` |
 | `enet_host_broadcast` | `host.c` | `blenet.Engine.broadcast` | `src/engine/send.blood` |
+| `enet_protocol_find_sent_reliable_command` | `protocol.c` | `blenet.find_sent_reliable_command` | `src/engine/ack.blood` |
+| `enet_protocol_remove_sent_reliable_command` | `protocol.c` | `blenet.remove_sent_reliable_command` | `src/engine/ack.blood` |
+| `enet_host_connect` | `host.c` | `blenet.Engine.connect` | `src/engine/connect.blood` |
+| `enet_protocol_handle_connect` | `protocol.c` | `blenet.handle_connect` | `src/engine/connect.blood` |
+| `enet_protocol_handle_verify_connect` | `protocol.c` | `blenet.handle_verify_connect` | `src/engine/connect.blood` |
+| `enet_peer_queue_acknowledgement` | `peer.c` | `blenet.queue_acknowledgement` | `src/engine/receive.blood` |
+| `enet_protocol_handle_ping` | `protocol.c` | `blenet.handle_ping` | `src/engine/receive.blood` |
+| `enet_protocol_handle_incoming_commands` | `protocol.c` | `blenet.handle_incoming_commands` | `src/engine/receive.blood` |
+| `enet_protocol_receive_incoming_commands` (intercept path) | `protocol.c` | `blenet.Engine.receive` | `src/engine/receive.blood` |
 | `ENetHost` (protocol fields) | `include/enet/enet.h` | `blenet.Engine` | `src/engine/engine.blood` |
 | `packetLoss`, `packetLossVariance`, `packetLossEpoch` | `include/enet/enet.h` | Not ported (non-goal) | |
