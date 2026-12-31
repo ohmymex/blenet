@@ -1,0 +1,310 @@
+namespace blenet
+
+@derive(Copy)
+priv struct FragSpec {
+    fragment: blenet.wire.Fragment
+    reliable: bool = true
+    epoch: u16 = 0
+    channel: u8 = 0
+}
+
+priv fn frag(start_seq: u16, count: u32, number: u32, total: u32, offset: u32, len: u16) -> FragSpec {
+    FragSpec {
+        fragment: blenet.wire.Fragment {
+            start_sequence_number: start_seq, fragment_count: count, fragment_number: number,
+            total_length: total, fragment_offset: offset,
+            payload: blenet.wire.Span { offset: 0, len: len.to_u64() },
+        },
+    }
+}
+
+priv fn fragment_command(spec: FragSpec) -> blenet.wire.Command {
+    let f = spec.fragment
+    let seq = if spec.reliable {
+        f.start_sequence_number.wrapping_add(f.fragment_number.to_u16())
+    } else { spec.epoch }
+    let code = if spec.reliable {
+        blenet.wire.COMMAND_SEND_FRAGMENT
+    } else { blenet.wire.COMMAND_SEND_UNRELIABLE_FRAGMENT }
+    blenet.wire.Command {
+        header: blenet.wire.CommandHeader {
+            command: code, channel_id: spec.channel, reliable_sequence_number: seq,
+            acknowledge: spec.reliable, unsequenced: false,
+        },
+        body: if spec.reliable { .SendFragment(f) } else { .SendUnreliableFragment(f) },
+    }
+}
+
+priv fn with_trailing_ping(f: FragSpec, sent_time: u16) -> Vec<u8> {
+    let payload = Vec.filled(f.fragment.payload.len, 7u8)
+    fixture_datagram(0, 0, .Some(sent_time), [fragment_command(f), ping_command(1)], [move payload, []])
+}
+
+priv fn deliver_fragment(mut e: Engine, spec: FragSpec, bytes: [u8]) {
+    assert spec.fragment.payload.len == bytes.len()
+    let packet = fixture_datagram(0, 0, .Some(2000), [fragment_command(spec)], [bytes.to_vec()])
+    e.receive(2000, fixture_addr(9000), packet)
+}
+
+priv fn check_bad_fragments(is_reliable: bool) fails { Error } {
+    let bad = [
+        frag(1, 2, 0, 10, 0, 0),
+        frag(1, 2, 2, 10, 0, 5),
+        frag(1, 10, 0, 5, 0, 1),
+        frag(1, 2, 0, 100, 100, 5),
+        frag(1, 2, 1, 100, 50, 60),
+        frag(1, 2, 0, 1001, 0, 5),
+        frag(1, 2, 0, 1001, 0, 1001),
+        frag(1, 0, 0, 10, 0, 1),
+        frag(1, 1048577, 0, 2000000, 0, 5),
+    ]
+    for item in bad {
+        let f = item
+        f.reliable = is_reliable
+        // Isolate the fragment count limit from the packet size limit.
+        let max_size = if f.fragment.fragment_count > 1048576 { 2000000u64 } else { 1000u64 }
+        let e = Engine.new(Config { peer_count: 1, maximum_packet_size: max_size })?
+        let _ = fixture_connect(mut e, 0, fixture_addr(9000), 1, 0)
+        e.receive(2000, fixture_addr(9000), with_trailing_ping(f, 2000))
+        assert e.peers[0].acknowledgements.is_empty()
+        assert e.peers[0].total_waiting_data == 0 && e.incoming.is_empty()
+    }
+    let e = Engine.new(Config { peer_count: 1 })?
+    let _ = fixture_connect(mut e, 0, fixture_addr(9000), 1, 0)
+    let valid = frag(1, 2, 0, 10, 0, 5)
+    valid.reliable = is_reliable
+    e.receive(2000, fixture_addr(9000), with_trailing_ping(valid, 2000))
+    let expected: u64 = if is_reliable { 2 } else { 1 }
+    assert e.peers[0].acknowledgements.len() == expected
+    assert e.peers[0].acknowledgements[expected - 1].command.command == blenet.wire.COMMAND_PING
+}
+
+test "fragment validation from 5aa1b68 stops the datagram" {
+    check_bad_fragments(true)?
+}
+
+test "unreliable fragments get the same validation" {
+    check_bad_fragments(false)?
+}
+
+test "mismatched fragment of a known start stops the datagram" {
+    for mode in [true, false] {
+        let e = Engine.new(Config { peer_count: 1 })?
+        let _ = fixture_connect(mut e, 0, fixture_addr(9000), 1, 0)
+        let first = frag(1, 2, 0, 10, 0, 5)
+        first.reliable = mode
+        deliver_fragment(mut e, first, [1, 2, 3, 4, 5])
+        e.peers[0].acknowledgements.clear()
+        for item in [frag(1, 2, 1, 12, 5, 5), frag(1, 3, 1, 10, 5, 5)] {
+            let f = item
+            f.reliable = mode
+            e.receive(2001, fixture_addr(9000), with_trailing_ping(f, 2001))
+            assert e.peers[0].acknowledgements.is_empty()
+            assert e.peers[0].total_waiting_data == 10 && e.incoming[0].fragments_remaining == 1
+        }
+    }
+}
+
+priv fn fragment_pattern(len: u64) -> Vec<u8> {
+    let bytes = Vec.filled(len, 0u8)
+    for i in 0..len { bytes[i] = (i * 31 + 7).to_u8() }
+    bytes
+}
+
+test "fragments assemble in any order" {
+    let bytes = fragment_pattern(5000)
+    for reverse in [false, true] {
+        let e = Engine.new(Config { peer_count: 1 })?
+        let _ = fixture_connect(mut e, 0, fixture_addr(9000), 1, 0)
+        for i in 0..4 {
+            let n = if reverse { 3 - i } else { i }
+            let offset = n * 1364
+            let len: u64 = if n == 3 { 908 } else { 1364 }
+            let f = frag(1, 4, n.to_u32(), 5000, offset.to_u32(), len.to_u16())
+            deliver_fragment(mut e, f, bytes[offset..offset + len])
+            assert e.peers[0].acknowledgements[i].command.reliable_sequence_number == n.to_u16() + 1
+            if i < 3 { assert e.poll_event().is_none() }
+        }
+        assert e.peers[0].channels[0].incoming_reliable_sequence_number == 4
+        assert e.poll_event() is .Some(.Received { bytes: got, delivery: .Reliable, .. }) && got == bytes
+        e.receive(2001, fixture_addr(9000), fixture_datagram(0, 0, .Some(2001), [reliable(0, 5)], [[9]]))
+        assert received_bytes(mut e) == [[9]]
+        assert e.peers[0].total_waiting_data == 0
+    }
+}
+
+test "repeated fragments are ignored" {
+    let e = Engine.new(Config { peer_count: 1 })?
+    let _ = fixture_connect(mut e, 0, fixture_addr(9000), 1, 0)
+    let a = frag(1, 2, 0, 4, 0, 2)
+    deliver_fragment(mut e, a, [1, 2])
+    deliver_fragment(mut e, a, [8, 9])
+    assert e.incoming.len() == 1 && e.incoming[0].fragments_remaining == 1 && e.poll_event().is_none()
+    assert e.peers[0].total_waiting_data == 4 && e.peers[0].acknowledgements.len() == 2
+    deliver_fragment(mut e, frag(1, 2, 1, 4, 2, 2), [3, 4])
+    assert received_bytes(mut e) == [[1, 2, 3, 4]]
+}
+
+test "fragment start outside the window is acked but ignored" {
+    let e = Engine.new(Config { peer_count: 1 })?
+    let _ = fixture_connect(mut e, 0, fixture_addr(9000), 1, 0)
+    let f = frag(36864, 2, 0, 4, 0, 2)
+    e.receive(2000, fixture_addr(9000), with_trailing_ping(f, 2000))
+    assert e.peers[0].acknowledgements.len() == 2
+    assert e.peers[0].acknowledgements[0].command.reliable_sequence_number == 36864
+    assert e.incoming.is_empty() && e.peers[0].total_waiting_data == 0
+}
+
+test "start entry reserves total_length in total_waiting_data" {
+    let e = Engine.new(Config { peer_count: 1, maximum_waiting_data: 10 })?
+    let _ = fixture_connect(mut e, 0, fixture_addr(9000), 1, 0)
+    deliver_fragment(mut e, frag(1, 2, 1, 10, 5, 5), [6, 7, 8, 9, 10])
+    assert e.peers[0].total_waiting_data == 10
+    e.receive(2001, fixture_addr(9000), with_trailing_ping(frag(3, 2, 0, 8, 0, 1), 2001))
+    assert e.peers[0].acknowledgements.len() == 1 && e.incoming.len() == 1
+    deliver_fragment(mut e, frag(1, 2, 0, 10, 0, 5), [1, 2, 3, 4, 5])
+    assert received_bytes(mut e) == [[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]]
+    assert e.peers[0].total_waiting_data == 0
+}
+
+priv fn unreliable_half(start: u16, number: u32) -> FragSpec {
+    let f = frag(start, 2, number, 4, number * 2, 2)
+    f.reliable = false
+    f
+}
+
+test "stale unreliable fragment is ignored" {
+    let e = Engine.new(Config { peer_count: 1 })?
+    let _ = fixture_connect(mut e, 0, fixture_addr(9000), 1, 0)
+    e.peers[0].channels[0].incoming_unreliable_sequence_number = 2
+    for i in 1..3 {
+        let f = unreliable_half(i.to_u16(), 0)
+        e.receive(2000, fixture_addr(9000), with_trailing_ping(f, 2000))
+    }
+    assert e.incoming.is_empty() && e.peers[0].acknowledgements.len() == 2
+}
+
+test "interleaved unreliable fragments are kept apart" {
+    let e = Engine.new(Config { peer_count: 1 })?
+    let _ = fixture_connect(mut e, 0, fixture_addr(9000), 1, 0)
+    deliver_fragment(mut e, unreliable_half(1, 0), [1, 2])
+    deliver_fragment(mut e, unreliable_half(2, 1), [7, 8])
+    assert e.poll_event().is_none() && e.peers[0].total_waiting_data == 8
+    deliver_fragment(mut e, unreliable_half(1, 1), [3, 4])
+    deliver_fragment(mut e, unreliable_half(2, 0), [5, 6])
+    let .Some(.Received { bytes, delivery, .. }) = e.poll_event() else { assert false }
+    assert delivery == .Unreliable { unreliable_fragments: true } && bytes == [1, 2, 3, 4]
+    assert received_bytes(mut e) == [[5, 6, 7, 8]]
+    assert e.peers[0].total_waiting_data == 0 && e.peers[0].acknowledgements.is_empty()
+}
+
+test "incomplete unreliable fragment is pruned by later data" {
+    let e = Engine.new(Config { peer_count: 1 })?
+    let _ = fixture_connect(mut e, 0, fixture_addr(9000), 1, 0)
+    deliver_fragment(mut e, unreliable_half(1, 0), [1, 2])
+    assert e.peers[0].total_waiting_data == 4
+    e.receive(2001, fixture_addr(9000), fixture_datagram(0, 0, .None, [unreliable(0, 0, 2)], [[9]]))
+    assert received_bytes(mut e) == [[9]]
+    assert e.peers[0].total_waiting_data == 0
+    assert list_is_empty(e.peers[0].channels[0].incoming_unreliable_commands)
+}
+
+test "reliable fragments span sequence zero and release queued data" {
+    let e = Engine.new(Config { peer_count: 1 })?
+    let _ = fixture_connect(mut e, 0, fixture_addr(9000), 1, 0)
+    e.peers[0].channels[0].incoming_reliable_sequence_number = 65534
+    e.receive(2000, fixture_addr(9000), fixture_datagram(0, 0, .Some(2000), [reliable(0, 1)], [[9]]))
+    deliver_fragment(mut e, frag(65535, 2, 1, 4, 2, 2), [3, 4])
+    assert e.poll_event().is_none()
+    deliver_fragment(mut e, frag(65535, 2, 0, 4, 0, 2), [1, 2])
+    assert received_bytes(mut e) == [[1, 2, 3, 4], [9]]
+    assert e.peers[0].channels[0].incoming_reliable_sequence_number == 1
+}
+
+test "unreliable starts with the same number wait for their reliable epoch" {
+    let e = Engine.new(Config { peer_count: 1 })?
+    let _ = fixture_connect(mut e, 0, fixture_addr(9000), 1, 0)
+    for i in 0..2 {
+        let f = unreliable_half(1, i.to_u32())
+        f.epoch = 1
+        deliver_fragment(mut e, f, [5, 6])
+        f.epoch = 0
+        deliver_fragment(mut e, f, [1, 2])
+    }
+    assert received_bytes(mut e) == [[1, 2, 1, 2]]
+    e.receive(2001, fixture_addr(9000), fixture_datagram(0, 0, .Some(2001), [reliable(0, 1)], [[9]]))
+    assert received_bytes(mut e) == [[9], [5, 6, 5, 6]]
+}
+
+test "fragment handlers reject invalid channels and states" {
+    let e = Engine.new(Config { peer_count: 1 })?
+    let _ = fixture_connect(mut e, 0, fixture_addr(9000), 1, 0)
+    for mode in [true, false] {
+        let f = frag(1, 2, 0, 2, 0, 1)
+        f.reliable = mode
+        f.channel = 1
+        e.receive(2000, fixture_addr(9000), with_trailing_ping(f, 2000))
+        f.channel = 0
+        change_state(mut e, 0, .DisconnectLater)
+        e.receive(2000, fixture_addr(9000), with_trailing_ping(f, 2000))
+        change_state(mut e, 0, .Connected)
+        assert e.incoming.is_empty() && e.peers[0].acknowledgements.is_empty()
+    }
+}
+
+test "80000 reliable bytes survive loss and duplication" {
+    let bytes = fragment_pattern(80000)
+    for seed in 0..8 {
+        let faults = Faults { drop_per_mille: 50, duplicate_per_mille: 50, jitter_ms: 10 }
+        let net = testnet_new(seed, 1000, faults)
+        let server = testnet_add(mut net, Config { peer_count: 1, instance_tag: 1 })
+        let client = testnet_add(mut net, Config { peer_count: 1, instance_tag: 2 })
+        let id = testnet_connect(mut net, client, server, 2, 42)
+        testnet_run_until(mut net, 2000)
+        assert net.nodes[server].events.len() == 1 && net.nodes[server].events[0] is .Connected { data: 42, .. }
+        net.nodes[server].events.clear()
+        net.nodes[client].engine.send(id, 1, bytes, .Reliable)?
+        testnet_run_until(mut net, 4500)
+        assert net.nodes[server].events.len() == 1
+        let .Received { channel: 1, bytes: got, delivery: .Reliable, .. } = net.nodes[server].events[0] else {
+            assert false
+        }
+        assert got == bytes
+        assert net.nodes[server].engine.peers[0].total_waiting_data == 0
+        assert net.nodes[client].engine.queued_bytes == 0
+        assert net.nodes[client].engine.peer_info(id)?.state == .Connected
+    }
+}
+
+test "a fragment cannot reuse a queued whole command as its start" {
+    for mode in [true, false] {
+        let e = Engine.new(Config { peer_count: 1 })?
+        let _ = fixture_connect(mut e, 0, fixture_addr(9000), 1, 0)
+        let held = if mode { reliable(0, 2) } else { unreliable(0, 1, 2) }
+        e.receive(2000, fixture_addr(9000), fixture_datagram(0, 0, .Some(2000), [held], [[1, 2]]))
+        assert e.peers[0].total_waiting_data == 2
+        e.peers[0].acknowledgements.clear()
+        let f = frag(2, 2, 0, 2, 0, 1)
+        f.epoch = 1
+        f.reliable = mode
+        e.receive(2001, fixture_addr(9000), with_trailing_ping(f, 2001))
+        assert e.peers[0].acknowledgements.is_empty() && e.incoming.len() == 1
+        assert e.incoming[0].data == [1, 2]
+    }
+}
+
+test "empty payload stops before the window check but stale metadata is skipped" {
+    for mode in [true, false] {
+        let e = Engine.new(Config { peer_count: 1 })?
+        let _ = fixture_connect(mut e, 0, fixture_addr(9000), 1, 0)
+        let f = frag(36864, 3, 0, 2, 0, 0)
+        f.reliable = mode
+        f.epoch = 36864
+        e.receive(2000, fixture_addr(9000), with_trailing_ping(f, 2000))
+        assert e.peers[0].acknowledgements.is_empty()
+        f.fragment.payload.len = 1
+        e.receive(2001, fixture_addr(9000), with_trailing_ping(f, 2001))
+        let count: u64 = if mode { 2 } else { 1 }
+        assert e.peers[0].acknowledgements.len() == count && e.incoming.is_empty()
+    }
+}
