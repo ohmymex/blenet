@@ -202,3 +202,194 @@ test "a forced drop consumes no random draws and takes priority over duplication
     fault_link_push(mut b, 1000, 0, 1, [1])
     assert drain_all(mut a, 1021) == drain_all(mut b, 1021)
 }
+
+@derive(Eq, Show)
+priv struct WireRecord {
+    at_ms: u32
+    from: u64
+    to: u64
+    bytes: Vec<u8>
+}
+
+priv struct Node {
+    engine: Engine
+    addr: std.sys.SocketAddr
+    tx: TxQueue
+    events: Vec<Event>
+}
+
+priv struct TestNet {
+    nodes: Vec<Node>
+    link: FaultLink
+    now: u32
+    log: Vec<WireRecord>
+    rng: Rng
+}
+
+priv const TESTNET_BASE_PORT: u16 = 40000
+
+priv fn testnet_new(seed: u64, start_ms: u32, faults: Faults) -> TestNet {
+    TestNet {
+        nodes: [], link: fault_link_new(seed, faults), now: start_ms, log: [], rng: Rng { state: seed },
+    }
+}
+
+priv fn testnet_add(mut net: TestNet, config: Config) -> u64 {
+    let index = net.nodes.len()
+    assert index <= (0xFFFFu16 - TESTNET_BASE_PORT).to_u64()
+    let addr = fixture_addr(TESTNET_BASE_PORT + index.to_u16())
+    let .Ok(engine) = try Engine.new(config) else { assert false }
+    net.nodes.push(Node { engine: move engine, addr, tx: TxQueue.new(), events: [] })
+    index
+}
+
+priv fn testnet_connect(mut net: TestNet, from: u64, to: u64, channel_count: u8, data: u32) -> PeerId {
+    let remote = net.nodes[to].addr
+    let connect_id = rng_next(mut net.rng).to_u32()
+    let .Ok(id) = try net.nodes[from].engine.connect(net.now, remote, channel_count, data, connect_id) else {
+        assert false
+    }
+    id
+}
+
+priv fn testnet_set_faults(mut net: TestNet, faults: Faults) {
+    net.link.faults = faults
+}
+
+priv fn testnet_drain_tx(mut net: TestNet, from: u64) {
+    for i in 0..net.nodes[from].tx.len() {
+        let remote = net.nodes[from].tx.remote(i)
+        if remote.port() < TESTNET_BASE_PORT { continue }
+        let to = (remote.port() - TESTNET_BASE_PORT).to_u64()
+        if to >= net.nodes.len() || net.nodes[to].addr != remote { continue }
+        let bytes = net.nodes[from].tx.datagram(i)
+        // Record each send once, before loss or duplication on the link.
+        net.log.push(WireRecord { at_ms: net.now, from, to, bytes: bytes.to_vec() })
+        fault_link_push(mut net.link, net.now, from, to, bytes)
+    }
+    net.nodes[from].tx.clear()
+}
+
+priv fn testnet_drain_events(mut node: Node) {
+    while node.engine.poll_event() is .Some(event) { node.events.push(move event) }
+}
+
+priv fn testnet_tick(mut node: Node, now: u32) {
+    node.engine.tick(now, mut node.tx)
+}
+
+priv fn testnet_step(mut net: TestNet) {
+    for i in 0..net.nodes.len() {
+        testnet_drain_tx(mut net, i)
+        testnet_drain_events(mut net.nodes[i])
+        testnet_tick(mut net.nodes[i], net.now)
+        testnet_drain_tx(mut net, i)
+    }
+    while fault_link_pop_due(mut net.link, net.now) is .Some(packet) {
+        let remote = net.nodes[packet.from].addr
+        net.nodes[packet.to].engine.receive(net.now, remote, packet.bytes)
+        testnet_drain_events(mut net.nodes[packet.to])
+    }
+    for i in 0..net.nodes.len() {
+        testnet_tick(mut net.nodes[i], net.now)
+        testnet_drain_tx(mut net, i)
+        testnet_drain_events(mut net.nodes[i])
+    }
+}
+
+priv fn testnet_run_until(mut net: TestNet, until_ms: u32) {
+    assert time_less_equal(net.now, until_ms)
+    let steps: u64 = 0
+    loop {
+        steps += 1
+        assert steps <= 1000000
+        testnet_step(mut net)
+        if net.now == until_ms { break }
+        let next = until_ms
+        if fault_link_next_arrival(net.link) is .Some(at) && time_less(at, next) { next = at }
+        for node in net.nodes {
+            if node.engine.next_deadline(net.now) is .Some(due) && time_less(due, next) { next = due }
+        }
+        net.now = if time_greater(next, net.now) { next } else { net.now.wrapping_add(1) }
+    }
+}
+
+test "two engines connect over the test network" {
+    let net = testnet_new(1, 1000, Faults {})
+    let server = testnet_add(mut net, Config { peer_count: 4, instance_tag: 1 })
+    let client = testnet_add(mut net, Config { peer_count: 1, instance_tag: 2 })
+    let id = testnet_connect(mut net, client, server, 2, 42)
+    testnet_run_until(mut net, 1100)
+    assert net.now == 1100 && net.nodes[client].events.len() == 1 && net.nodes[server].events.len() == 1
+    assert net.nodes[client].events[0] is .Connected { peer, remote, .. } && peer == id && remote == fixture_addr(40000)
+    assert net.nodes[server].events[0] is .Connected { data: 42, remote, .. } && remote == fixture_addr(40001)
+    assert net.nodes[client].engine.peer_info(id)?.state == .Connected
+    assert net.log.len() == 4
+    for i in 0..4 {
+        assert net.log[i].at_ms == 1000 + i.to_u32()
+        assert net.log[i].from == 1 - i % 2 && net.log[i].to == i % 2
+    }
+    let ack_ping = fixture_decode(net.log[2].bytes, false)
+    assert ack_ping.commands.len() == 2 && ack_ping.commands[1].body is .Ping
+    assert fault_link_next_arrival(net.link).is_none()
+}
+
+priv fn handshake_log(seed: u64) -> Vec<WireRecord> {
+    let net = testnet_new(seed, 1000, Faults { drop_per_mille: 100, jitter_ms: 10 })
+    let server = testnet_add(mut net, Config { peer_count: 1, instance_tag: 1 })
+    let client = testnet_add(mut net, Config { peer_count: 1, instance_tag: 2 })
+    let _ = testnet_connect(mut net, client, server, 2, 42)
+    testnet_run_until(mut net, 4000)
+    assert net.nodes[server].events[0] is .Connected { data: 42, .. }
+    net.log
+}
+
+test "seeded loss and jitter reproduce the full wire log" {
+    let a = handshake_log(7)
+    let b = handshake_log(7)
+    assert a.len() >= 4 && a == b
+    assert a != handshake_log(8)
+}
+
+test "a dropped connect is retried at its deadline and survives a fault change" {
+    let net = testnet_new(9, 1000, Faults { drop_per_mille: 1000 })
+    let a = testnet_add(mut net, Config { peer_count: 1, instance_tag: 1 })
+    let b = testnet_add(mut net, Config { peer_count: 1, instance_tag: 2 })
+    let _ = testnet_connect(mut net, a, b, 2, 17)
+    testnet_run_until(mut net, 1499)
+    assert net.now == 1499 && net.log.len() == 1 && net.log[0].at_ms == 1000
+    assert net.nodes[b].engine.stats().received_datagrams == 0
+    testnet_set_faults(mut net, Faults { delay_ms: 10 })
+    testnet_run_until(mut net, 1500)
+    assert net.log.len() == 2 && net.log[1].at_ms == 1500
+    assert fault_link_next_arrival(net.link) == .Some(1510)
+    testnet_run_until(mut net, 1530)
+    assert net.nodes[b].events[0] is .Connected { data: 17, .. }
+    assert net.nodes[a].events[0] is .Connected { .. }
+}
+
+test "a step drains existing output once and discards unknown addresses" {
+    let net = testnet_new(9, 1000, Faults {})
+    let a = testnet_add(mut net, Config { peer_count: 1, instance_tag: 1 })
+    let b = testnet_add(mut net, Config { peer_count: 1, instance_tag: 2 })
+    tx_push(mut net.nodes[a].tx, fixture_addr(39999), [0])
+    tx_push(mut net.nodes[a].tx, fixture_addr(40002), [1])
+    tx_push(mut net.nodes[a].tx, ip_addr(10, 0, 0, 1, 40001), [2])
+    tx_push(mut net.nodes[a].tx, fixture_addr(40001), [3])
+    testnet_step(mut net)
+    assert net.nodes[a].tx.len() == 0 && net.log.len() == 1
+    assert net.log[0].bytes == [3] && net.log[0].to == b
+    testnet_run_until(mut net, 1001)
+    assert net.nodes[b].engine.stats().received_datagrams == 1 && net.log.len() == 1
+}
+
+test "the test network delivers a handshake across time zero" {
+    let net = testnet_new(7, 0xFFFFFFFE, Faults {})
+    let a = testnet_add(mut net, Config { peer_count: 1, instance_tag: 1 })
+    let b = testnet_add(mut net, Config { peer_count: 1, instance_tag: 2 })
+    let _ = testnet_connect(mut net, a, b, 1, 7)
+    testnet_run_until(mut net, 1)
+    assert net.now == 1 && net.log[2].at_ms == 0
+    assert net.nodes[a].events[0] is .Connected { .. }
+    assert net.nodes[b].events[0] is .Connected { data: 7, .. }
+}
