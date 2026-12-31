@@ -105,6 +105,10 @@ priv fn process_incoming_body(
         if slot_opt.is_none() && cmd.header.command != blenet.wire.COMMAND_CONNECT { break }
 
         let handled = match cmd.body {
+            .Acknowledge { .. } => {
+                let .Some(slot) = slot_opt else { break }
+                handle_acknowledge(mut e, slot, immediate, cmd)
+            },
             .Connect(_) => {
                 if slot_opt.is_some() { break }
                 match handle_connect(mut e, remote, cmd) {

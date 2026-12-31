@@ -137,24 +137,30 @@ test "connect picks the first free slot" {
     assert (try e.connect(100, fixture_addr(9002), 2, 0, 0x3333)).err() == .Some(Error.NoFreePeer)
 }
 
-test "handshake bytes match the recorded C session" {
-    // testdata/enet-1.3.18/plain/handshake.txt datagrams 0-2
+test "handshake completes like the recorded C session" {
+    // testdata/enet-1.3.18/plain/handshake.txt datagrams 0-3
     let server = Engine.new(Config { peer_count: 32, channel_limit: 2, instance_tag: 1 })?
     let client = Engine.new(Config { peer_count: 1, channel_limit: 2, instance_tag: 2 })?
     let tx = TxQueue.new()
     let _ = client.connect(0x5b38, fixture_addr(17091), 2, 0, 0x77004d86)?
     client.tick(0x5b38, mut tx)
-    assert tx.datagram(0).to_vec() == fixture_hex("8fff5b3882ff00010000ffff0000057000010000000000020000000000000000000013880000000200000002864d007700000000")
+    assert tx.len() == 1 && tx.datagram(0).to_vec() == fixture_hex("8fff5b3882ff00010000ffff0000057000010000000000020000000000000000000013880000000200000002864d007700000000")
     let connect = tx.datagram(0).to_vec()
     tx.clear()
     server.receive(0x5b3a, fixture_addr(17092), connect)
     server.tick(0x5b3a, mut tx)
-    assert tx.datagram(0).to_vec() == fixture_hex("80005b3a83ff0001000000000000057000010000000000020000000000000000000013880000000200000002864d0077")
+    assert tx.len() == 1 && tx.datagram(0).to_vec() == fixture_hex("80005b3a83ff0001000000000000057000010000000000020000000000000000000013880000000200000002864d0077")
     let verify = tx.datagram(0).to_vec()
     tx.clear()
     client.receive(0x5b3d, fixture_addr(17091), verify)
     assert client.event_ready()
     assert client.poll_event() is .Some(.Connected { data: 0, .. })
     client.tick(0x5b3d, mut tx)
-    assert tx.datagram(0).to_vec() == fixture_hex("80005b3d01ff000100015b3a85ff0002")
+    assert tx.len() == 1 && tx.datagram(0).to_vec() == fixture_hex("80005b3d01ff000100015b3a85ff0002")
+    let ack_ping = tx.datagram(0).to_vec()
+    tx.clear()
+    server.receive(0x5b3f, fixture_addr(17092), ack_ping)
+    assert server.poll_event() is .Some(.Connected { data: 0, .. })
+    server.tick(0x5b3f, mut tx)
+    assert tx.len() == 1 && tx.datagram(0).to_vec() == fixture_hex("000001ff000200025b3d")
 }
