@@ -1,0 +1,209 @@
+namespace blenet
+
+priv struct Recorded {
+    from_client: bool
+    bytes: Vec<u8>
+}
+
+@derive(Copy, Eq, Show)
+priv struct SideClocks {
+    client_ms: u32 = 0
+    server_ms: u32 = 0
+}
+
+priv fn parse_decimal(s: str) -> Option<u64> {
+    if s.len() == 0 { return .None }
+    let value: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 0x30u8 || b > 0x39u8 { return .None }
+        let digit = (b - 0x30u8).to_u64()
+        if value > (0xFFFFFFFFFFFFFFFFu64 - digit) / 10u64 { return .None }
+        value = value * 10u64 + digit
+    }
+    .Some(value)
+}
+
+priv fn parse_session(text: str) -> Vec<Recorded> fails { std.Malformed } {
+    let out: Vec<Recorded> = []
+    let line_num: u64 = 0
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.len() == 0 || trimmed.starts_with("#") {
+            line_num += 1
+            continue
+        }
+        let fields = trimmed.split(" ")
+        if fields.len() < 6 { fail std.Malformed { at: line_num } }
+        let from_client = if fields[1] == "C->S" {
+            true
+        } else if fields[1] == "S->C" {
+            false
+        } else {
+            fail std.Malformed { at: line_num }
+        }
+        let .Some(expected_len) = parse_decimal(fields[4]) else { fail std.Malformed { at: line_num } }
+        let raw = std.bytes.Bytes.new()
+        let _ = raw.push_hex_decoded(fields[5])?
+        if raw.len() != expected_len { fail std.Malformed { at: line_num } }
+        out.push(Recorded { from_client, bytes: std.bytes.Bytes.into_vec(move raw) })
+        line_num += 1
+    }
+    out
+}
+
+priv fn load_session(path: str) -> Vec<Recorded> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text(path)?
+    parse_session(text)?
+}
+
+priv fn extract_connect_id(datagram: [u8], has_checksum: bool, has_rc: bool) -> u32 fails { std.Malformed } {
+    let dh = blenet.wire.read_header(datagram, has_checksum)?
+    let raw_body = datagram[dh.body_offset..]
+    let inflated = std.bytes.Bytes.new()
+    let body: [u8] = if dh.header.compressed {
+        if !has_rc { fail std.Malformed { at: dh.body_offset } }
+        let limit = blenet.wire.MAXIMUM_MTU.to_u64() - dh.body_offset
+        let rc = blenet.compress.RangeCoder.new()
+        let n = rc.decompress(raw_body, limit, mut inflated)?
+        if n == 0 || n > limit { fail std.Malformed { at: dh.body_offset } }
+        inflated.view_range(0, n)
+    } else {
+        raw_body
+    }
+    let cursor = blenet.wire.CommandCursor.new()
+    let .Some(cmd) = cursor.next(body) else { fail std.Malformed { at: dh.body_offset } }
+    match cmd.body {
+        .Connect(c) => c.connect_id,
+        _ => fail std.Malformed { at: dh.body_offset },
+    }
+}
+
+priv fn datagram_sent_time(datagram: [u8], has_checksum: bool) -> Option<u32> fails { std.Malformed } {
+    let dh = blenet.wire.read_header(datagram, has_checksum)?
+    match dh.header.sent_time {
+        .Some(ts) => .Some(ts.to_u32()),
+        .None => .None,
+    }
+}
+
+priv fn next_sent_time(
+    recorded: Vec<Recorded>,
+    from: u64,
+    from_client: bool,
+    has_checksum: bool,
+    fallback: u32,
+) -> u32 fails { std.Malformed } {
+    for i in from..recorded.len() {
+        if recorded[i].from_client != from_client { continue }
+        if datagram_sent_time(recorded[i].bytes, has_checksum)? is .Some(ts) {
+            return ts
+        }
+    }
+    fallback
+}
+
+priv fn seed_clocks(recorded: Vec<Recorded>, has_checksum: bool) -> SideClocks fails { std.Malformed } {
+    let client_ms = next_sent_time(recorded, 0, true, has_checksum, 0)?
+    let server_ms = next_sent_time(recorded, 0, false, has_checksum, 0)?
+    SideClocks { client_ms, server_ms }
+}
+
+priv fn SideClocks.advance(mut c: SideClocks, from_client: bool, sent_time: Option<u32>) -> u32 {
+    if sent_time is .Some(ts) {
+        if from_client {
+            c.client_ms = ts
+        } else {
+            c.server_ms = ts
+        }
+    }
+    if from_client { c.client_ms } else { c.server_ms }
+}
+
+@tag("fs")
+test "load_session parses all 21 recorded C files" {
+    provide { std.sys.SystemFs } {
+        let modes: Vec<str> = ["plain", "crc", "crc-rc"]
+        let names: Vec<str> = [
+            "handshake",
+            "reliable_small",
+            "reliable_frag_5000",
+            "unreliable",
+            "unsequenced",
+            "ping",
+            "disconnect",
+        ]
+        let total: u64 = 0
+        for mode in modes {
+            let has_crc = mode != "plain"
+            let has_rc = mode == "crc-rc"
+            let mode_total: u64 = 0
+            for name in names {
+                let recorded = load_session("testdata/enet-1.3.18/$mode/$name.txt")?
+                assert recorded.len() >= 4
+                assert recorded[0].from_client
+                assert !recorded[1].from_client
+                if name == "handshake" { assert recorded.len() == 4 }
+                if name == "reliable_small" { assert recorded.len() == 8 }
+                let cid = extract_connect_id(recorded[0].bytes, has_crc, has_rc)?
+                if mode == "plain" && name == "handshake" { assert cid == 0x77004d86 }
+                if mode == "crc-rc" && name == "handshake" { assert cid == 0x1e36d644 }
+                for i in 0..recorded.len() {
+                    let _ = datagram_sent_time(recorded[i].bytes, has_crc)?
+                }
+                mode_total += recorded.len()
+            }
+            assert mode_total == 50
+            total += mode_total
+        }
+        assert total == 150
+    }
+}
+
+@tag("fs")
+test "side clocks advance independently on recorded sessions" {
+    provide { std.sys.SystemFs } {
+        let recorded = load_session("testdata/enet-1.3.18/plain/reliable_small.txt")?
+        let clocks = seed_clocks(recorded, false)?
+        assert clocks.client_ms == 0x5b5a
+        assert clocks.server_ms == 0x5b5d
+        assert datagram_sent_time(recorded[4].bytes, false)? == .Some(0x5b7b)
+        assert datagram_sent_time(recorded[6].bytes, false)? == .Some(0x5b7e)
+
+        let expected_c: Vec<u32> = [0x5b5a, 0x5b5a, 0x5b60, 0x5b60, 0x5b7b, 0x5b7b, 0x5b7b, 0x5b7b]
+        let expected_s: Vec<u32> = [0x5b5d, 0x5b5d, 0x5b5d, 0x5b5d, 0x5b5d, 0x5b5d, 0x5b7e, 0x5b7e]
+        for i in 0..recorded.len() {
+            let st = datagram_sent_time(recorded[i].bytes, false)?
+            let _ = clocks.advance(recorded[i].from_client, st)
+            assert clocks.client_ms == expected_c[i]
+            assert clocks.server_ms == expected_s[i]
+        }
+        assert next_sent_time(recorded, 3, false, false, 0x5b5d)? == 0x5b7e
+        assert next_sent_time(recorded, 7, true, false, 0x5b7b)? == 0x5b7b
+    }
+}
+
+test "parse_session rejects invalid direction, length mismatch, and short lines" {
+    let valid = "# header\n\n0 C->S handshake 1.0 2 8000 | peer=0x000\n"
+    let ok = parse_session(valid)?
+    assert ok.len() == 1
+    assert ok[0].from_client
+    assert ok[0].bytes == [0x80u8, 0x00u8]
+
+    assert (try parse_session("0 X->Y handshake 1.0 2 8000 | bad")).is_err()
+    assert (try parse_session("0 C->S handshake 1.0 4 8000 | bad")).is_err()
+    assert (try parse_session("0 C->S handshake 1.0 2")).is_err()
+    assert (try parse_session("0 C->S handshake 1.0 ab 8000 | bad")).is_err()
+}
+
+test "extract_connect_id rejects compressed datagram without rc mode" {
+    let out = std.bytes.Bytes.new()
+    blenet.wire.write_header(mut out, blenet.wire.Header {
+        peer_id: 0x0FFF,
+        session: 0,
+        compressed: true,
+        sent_time: .Some(100),
+    })
+    out.push_byte(0x01u8)
+    assert (try extract_connect_id(out.view_of(), false, false)).is_err()
+}
