@@ -66,6 +66,7 @@ priv fn check_round_trip_mode(mode: str, has_checksum: bool) -> u64 needs { std.
     total
 }
 
+@tag("fs")
 test "golden vectors plain mode round trip byte for byte" {
     provide { std.sys.SystemFs } {
         let count = check_round_trip_mode("plain", false)?
@@ -73,6 +74,7 @@ test "golden vectors plain mode round trip byte for byte" {
     }
 }
 
+@tag("fs")
 test "golden vectors crc mode round trip byte for byte" {
     provide { std.sys.SystemFs } {
         let count = check_round_trip_mode("crc", true)?
@@ -80,6 +82,7 @@ test "golden vectors crc mode round trip byte for byte" {
     }
 }
 
+@tag("fs")
 test "crc datagrams decoded with has_checksum false do not trap" {
     provide { std.sys.SystemFs } {
         let datagrams = load_vector_hexes("testdata/enet-1.3.18/crc/handshake.txt")?
@@ -97,6 +100,7 @@ test "crc datagrams decoded with has_checksum false do not trap" {
     }
 }
 
+@tag("fs")
 test "golden vectors crc-rc mode decompress, verify CRC, and recompress all 50 datagrams" {
     provide { std.sys.SystemFs } {
         let scenarios: Vec<str> = [
