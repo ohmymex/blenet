@@ -1,0 +1,79 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: "0.0.28"
+
+jobs:
+  blood-linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood
+        run: sh tools/ci/install-blood.sh linux-x86_64
+      - name: Fetch dependencies
+        run: blood pkg fetch
+      - run: blood check
+      - run: blood lint
+      - run: blood test
+
+  # macOS and Windows runners cost more Actions minutes on a private repository,
+  # so they run on main only.
+  blood-macos:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood
+        run: sh tools/ci/install-blood.sh macos-arm64
+      - name: Fetch dependencies
+        run: blood pkg fetch
+      - run: blood check
+      - run: blood lint
+      - run: blood test
+
+  blood-windows:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: windows-2025
+    # Blood support for Windows is experimental in 0.0.28. This job reports
+    # status without failing the run until the platform phase makes it required.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $archive = "blood-$env:BLOOD_VERSION-windows-x86_64.zip"
+          $base = "https://github.com/anomalyco/blood/releases/download/v$env:BLOOD_VERSION"
+          $tmp = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'blood-dl')
+          Invoke-WebRequest "$base/$archive" -OutFile (Join-Path $tmp $archive)
+          Invoke-WebRequest "$base/SHA256SUMS.txt" -OutFile (Join-Path $tmp 'SHA256SUMS.txt')
+          $line = Select-String -Path (Join-Path $tmp 'SHA256SUMS.txt') -Pattern "  $archive$"
+          $want = ($line.Line -split '\s+')[0].ToLower()
+          $got = (Get-FileHash (Join-Path $tmp $archive) -Algorithm SHA256).Hash.ToLower()
+          if ($want -ne $got) { throw "SHA-256 mismatch for $archive" }
+          $dest = Join-Path $env:RUNNER_TEMP 'blood'
+          Expand-Archive (Join-Path $tmp $archive) -DestinationPath $dest
+          Add-Content -Path $env:GITHUB_PATH -Value $dest
+          & (Join-Path $dest 'blood.exe') --version
+      - name: Fetch dependencies
+        run: blood pkg fetch
+      - run: blood check
+      - run: blood lint
+      - run: blood test
+
+  interop-harness:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build upstream ENet and the reference peer
+        run: sh tools/interop/build.sh "$RUNNER_TEMP/enet"
+      - name: Loopback smoke test against upstream ENet
+        run: sh tools/interop/smoke.sh "$RUNNER_TEMP/enet/bin"
