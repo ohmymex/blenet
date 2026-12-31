@@ -70,6 +70,12 @@ blenet follows `lsalzman/enet` commit `5aa1b68` (2026-12-21, version 1.3.18 plus
 | `enet_protocol_handle_verify_connect` | `protocol.c` | `blenet.handle_verify_connect` | `src/engine/connect.blood` |
 | `enet_peer_queue_acknowledgement` | `peer.c` | `blenet.queue_acknowledgement` | `src/engine/receive.blood` |
 | `enet_protocol_handle_ping` | `protocol.c` | `blenet.handle_ping` | `src/engine/receive.blood` |
+| `enet_peer_dispatch_incoming_unreliable_commands` | `peer.c` | `blenet.dispatch_incoming_unreliable_commands` | `src/engine/incoming.blood` |
+| `enet_peer_dispatch_incoming_reliable_commands` | `peer.c` | `blenet.dispatch_incoming_reliable_commands` | `src/engine/incoming.blood` |
+| `enet_peer_queue_incoming_command` | `peer.c` | `blenet.queue_incoming_command` | `src/engine/incoming.blood` |
+| `enet_protocol_handle_send_reliable` | `protocol.c` | `blenet.handle_send_reliable` | `src/engine/incoming.blood` |
+| `enet_protocol_handle_send_unreliable` | `protocol.c` | `blenet.handle_send_unreliable` | `src/engine/incoming.blood` |
+| `enet_protocol_handle_send_unsequenced` | `protocol.c` | `blenet.handle_send_unsequenced` | `src/engine/incoming.blood` |
 | `enet_protocol_handle_incoming_commands` | `protocol.c` | `blenet.handle_incoming_commands` | `src/engine/receive.blood` |
 | `enet_protocol_receive_incoming_commands` (intercept path) | `protocol.c` | `blenet.Engine.receive` | `src/engine/receive.blood` |
 | `enet_peer_ping` | `peer.c` | `blenet.peer_ping` | `src/engine/tick.blood` |

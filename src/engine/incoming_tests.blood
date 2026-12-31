@@ -1,0 +1,339 @@
+namespace blenet
+
+priv fn reliable(channel: u8, seq: u16) -> blenet.wire.Command {
+    blenet.wire.Command {
+        header: blenet.wire.CommandHeader {
+            command: blenet.wire.COMMAND_SEND_RELIABLE,
+            acknowledge: true,
+            unsequenced: false,
+            channel_id: channel,
+            reliable_sequence_number: seq,
+        },
+        body: .SendReliable { payload: blenet.wire.Span { offset: 0, len: 0 } },
+    }
+}
+
+priv fn unreliable(channel: u8, reliable_seq: u16, unreliable_seq: u16) -> blenet.wire.Command {
+    blenet.wire.Command {
+        header: blenet.wire.CommandHeader {
+            command: blenet.wire.COMMAND_SEND_UNRELIABLE,
+            acknowledge: false,
+            unsequenced: false,
+            channel_id: channel,
+            reliable_sequence_number: reliable_seq,
+        },
+        body: .SendUnreliable {
+            unreliable_sequence_number: unreliable_seq,
+            payload: blenet.wire.Span { offset: 0, len: 0 },
+        },
+    }
+}
+
+priv fn unsequenced(channel: u8, group: u16) -> blenet.wire.Command {
+    blenet.wire.Command {
+        header: blenet.wire.CommandHeader {
+            command: blenet.wire.COMMAND_SEND_UNSEQUENCED,
+            acknowledge: false,
+            unsequenced: true,
+            channel_id: channel,
+            reliable_sequence_number: 0,
+        },
+        body: .SendUnsequenced {
+            unsequenced_group: group,
+            payload: blenet.wire.Span { offset: 0, len: 0 },
+        },
+    }
+}
+
+priv fn received_bytes(mut e: Engine) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    while e.poll_event() is .Some(ev) {
+        if ev is .Received { bytes, .. } {
+            out.push(move bytes)
+        }
+    }
+    out
+}
+
+priv fn deliver_unsequenced(mut e: Engine, group: u16) -> bool {
+    let dg = fixture_datagram(0, 0, .Some(2000), [unsequenced(0, group)], [[group.to_u8()]])
+    e.receive(2000, fixture_addr(9000), dg)
+    received_bytes(mut e).len() == 1
+}
+
+priv struct ReceivedMsg {
+    channel: u8
+    bytes: Vec<u8>
+    delivery: Delivery
+}
+
+priv fn pump_fault_link(
+    mut client: Engine,
+    mut server: Engine,
+    mut link: FaultLink,
+    now_ms: u32,
+    until_ms: u32,
+    mut server_msgs: Vec<ReceivedMsg>,
+) {
+    let cli_addr = fixture_addr(18001)
+    let srv_addr = fixture_addr(18002)
+    let tx = TxQueue.new()
+    let t = now_ms
+    while time_less(t, until_ms) || t == until_ms {
+        tx.clear()
+        client.tick(t, mut tx)
+        for i in 0..tx.len() { fault_link_push(mut link, t, 0, 1, tx.datagram(i)) }
+        tx.clear()
+        server.tick(t, mut tx)
+        for i in 0..tx.len() { fault_link_push(mut link, t, 1, 0, tx.datagram(i)) }
+
+        while fault_link_pop_due(mut link, t) is .Some(pkt) {
+            if pkt.to == 1 {
+                server.receive(t, cli_addr, pkt.bytes)
+            } else {
+                client.receive(t, srv_addr, pkt.bytes)
+            }
+            while client.poll_event() is .Some(_) {}
+            while server.poll_event() is .Some(ev) {
+                if ev is .Received { channel, bytes, delivery, .. } {
+                    server_msgs.push(ReceivedMsg { channel, bytes: move bytes, delivery })
+                }
+            }
+        }
+        t = t.wrapping_add(1)
+    }
+}
+
+test "unreliable after a reliable restarts at 1 and is still delivered" {
+    let e = Engine.new(Config { peer_count: 1, instance_tag: 1 })?
+    let _ = fixture_connect(mut e, 0, fixture_addr(9000), 1, 0)
+    let cmds: Vec<blenet.wire.Command> = [unreliable(0, 0, 1), unreliable(0, 0, 2), reliable(0, 1), unreliable(0, 1, 1)]
+    e.receive(2000, fixture_addr(9000), fixture_datagram(0, 0, .Some(2000), cmds, [[1], [2], [3], [4]]))
+    assert received_bytes(mut e) == [[1], [2], [3], [4]]
+}
+
+test "unsequenced window follows handle_send_unsequenced" {
+    let e = Engine.new(Config { peer_count: 1, instance_tag: 1 })?
+    let _ = fixture_connect(mut e, 0, fixture_addr(9000), 1, 0)
+    assert deliver_unsequenced(mut e, 5)
+    assert !deliver_unsequenced(mut e, 5)
+    assert deliver_unsequenced(mut e, 1024)
+    assert e.peers[0].incoming_unsequenced_group == 1024
+    assert !deliver_unsequenced(mut e, 1000)
+    assert !deliver_unsequenced(mut e, 33792)
+    assert deliver_unsequenced(mut e, 33791)
+    assert e.peers[0].incoming_unsequenced_group == 32768
+}
+
+test "reliable packets wait for the missing sequence" {
+    let e = Engine.new(Config { peer_count: 1, instance_tag: 1 })?
+    let _ = fixture_connect(mut e, 0, fixture_addr(9000), 1, 0)
+    e.receive(2000, fixture_addr(9000), fixture_datagram(0, 0, .Some(2000), [reliable(0, 2)], [[2]]))
+    assert received_bytes(mut e).len() == 0
+    assert e.peers[0].acknowledgements.len() == 1
+
+    e.receive(2001, fixture_addr(9000), fixture_datagram(0, 0, .Some(2001), [reliable(0, 2)], [[2]]))
+    assert received_bytes(mut e).len() == 0
+    assert e.peers[0].acknowledgements.len() == 2
+
+    e.receive(2002, fixture_addr(9000), fixture_datagram(0, 0, .Some(2002), [reliable(0, 1)], [[1]]))
+    assert received_bytes(mut e) == [[1], [2]]
+    assert e.peers[0].acknowledgements.len() == 3
+
+    e.receive(2003, fixture_addr(9000), fixture_datagram(0, 0, .Some(2003), [reliable(0, 2)], [[2]]))
+    assert received_bytes(mut e).len() == 0
+    assert e.peers[0].acknowledgements.len() == 4
+}
+
+test "reliable window accepts up to six windows ahead" {
+    let e = Engine.new(Config { peer_count: 1, instance_tag: 1 })?
+    let _ = fixture_connect(mut e, 0, fixture_addr(9000), 1, 0)
+    e.receive(2000, fixture_addr(9000), fixture_datagram(0, 0, .Some(2000), [reliable(0, 24581)], [[1]]))
+    assert received_bytes(mut e).len() == 0
+    assert !list_is_empty(e.peers[0].channels[0].incoming_reliable_commands)
+
+    e.receive(2001, fixture_addr(9000), fixture_datagram(0, 0, .Some(2001), [reliable(0, 28672)], [[2]]))
+    e.receive(2002, fixture_addr(9000), fixture_datagram(0, 0, .Some(2002), [reliable(0, 36864)], [[3]]))
+    assert received_bytes(mut e).len() == 0
+    let count: u64 = 0
+    let cur = list_begin(e.peers[0].channels[0].incoming_reliable_commands)
+    while cur != NIL {
+        count += 1
+        cur = list_next(e.incoming_links, e.peers[0].channels[0].incoming_reliable_commands, cur)
+    }
+    assert count == 1
+}
+
+test "reliable numbers wrap at 65535" {
+    let e = Engine.new(Config { peer_count: 1, instance_tag: 1 })?
+    let _ = fixture_connect(mut e, 0, fixture_addr(9000), 1, 0)
+    e.peers[0].channels[0].incoming_reliable_sequence_number = 65535
+    e.receive(2000, fixture_addr(9000), fixture_datagram(0, 0, .Some(2000), [reliable(0, 0)], [[0xAA]]))
+    assert received_bytes(mut e) == [[0xAA]]
+    assert e.peers[0].channels[0].incoming_reliable_sequence_number == 0
+}
+
+test "unreliable waits for its reliable epoch" {
+    let e = Engine.new(Config { peer_count: 1, instance_tag: 1 })?
+    let _ = fixture_connect(mut e, 0, fixture_addr(9000), 1, 0)
+    e.receive(2000, fixture_addr(9000), fixture_datagram(0, 0, .Some(2000), [unreliable(0, 1, 1)], [[2]]))
+    assert received_bytes(mut e).len() == 0
+    e.receive(2001, fixture_addr(9000), fixture_datagram(0, 0, .Some(2001), [reliable(0, 1)], [[1]]))
+    assert received_bytes(mut e) == [[1], [2]]
+}
+
+test "stale unreliable is dropped" {
+    let e = Engine.new(Config { peer_count: 1, instance_tag: 1 })?
+    let _ = fixture_connect(mut e, 0, fixture_addr(9000), 1, 0)
+    e.peers[0].channels[0].incoming_reliable_sequence_number = 3
+    e.peers[0].channels[0].incoming_unreliable_sequence_number = 5
+    e.receive(2000, fixture_addr(9000), fixture_datagram(0, 0, .Some(2000), [unreliable(0, 3, 5), unreliable(0, 3, 4)], [[1], [2]]))
+    assert received_bytes(mut e).len() == 0
+    e.receive(2001, fixture_addr(9000), fixture_datagram(0, 0, .Some(2001), [unreliable(0, 3, 6)], [[3]]))
+    assert received_bytes(mut e) == [[3]]
+}
+
+test "unsequenced jumps the queue" {
+    let e = Engine.new(Config { peer_count: 1, instance_tag: 1 })?
+    let _ = fixture_connect(mut e, 0, fixture_addr(9000), 1, 0)
+    e.receive(2000, fixture_addr(9000), fixture_datagram(0, 0, .Some(2000), [unreliable(0, 1, 1), unsequenced(0, 1)], [[1], [2]]))
+    assert received_bytes(mut e) == [[2]]
+    e.receive(2001, fixture_addr(9000), fixture_datagram(0, 0, .Some(2001), [reliable(0, 1)], [[3]]))
+    assert received_bytes(mut e) == [[3], [1]]
+}
+
+test "unsequenced group wraps at 65536" {
+    let e = Engine.new(Config { peer_count: 1, instance_tag: 1 })?
+    let _ = fixture_connect(mut e, 0, fixture_addr(9000), 1, 0)
+    e.peers[0].incoming_unsequenced_group = 64512
+    assert deliver_unsequenced(mut e, 10)
+    assert e.peers[0].incoming_unsequenced_group == 0
+}
+
+test "maximum_waiting_data stops the datagram" {
+    let e = Engine.new(Config { peer_count: 1, instance_tag: 1, maximum_waiting_data: 100 })?
+    let _ = fixture_connect(mut e, 0, fixture_addr(9000), 1, 0)
+    let p60: Vec<u8> = Vec.filled(60, 7u8)
+    e.receive(2000, fixture_addr(9000), fixture_datagram(0, 0, .Some(2000), [reliable(0, 1)], [p60.clone()]))
+    e.receive(2001, fixture_addr(9000), fixture_datagram(0, 0, .Some(2001), [reliable(0, 2)], [p60.clone()]))
+    assert e.peers[0].acknowledgements.len() == 2
+    assert e.peers[0].total_waiting_data == 120
+
+    e.receive(2002, fixture_addr(9000), fixture_datagram(0, 0, .Some(2002), [reliable(0, 3)], [p60.clone()]))
+    assert e.peers[0].acknowledgements.len() == 2
+
+    assert e.poll_event() is .Some(.Received { .. })
+    assert e.poll_event() is .Some(.Received { .. })
+    assert e.peers[0].total_waiting_data == 0
+
+    e.receive(2003, fixture_addr(9000), fixture_datagram(0, 0, .Some(2003), [reliable(0, 3)], [p60]))
+    assert e.peers[0].acknowledgements.len() == 3
+    assert e.poll_event() is .Some(.Received { .. })
+}
+
+test "disconnect-later peers ack but drop data" {
+    let e = Engine.new(Config { peer_count: 1, instance_tag: 1 })?
+    let _ = fixture_connect(mut e, 0, fixture_addr(9000), 1, 0)
+    change_state(mut e, 0, .DisconnectLater)
+    e.receive(2000, fixture_addr(9000), fixture_datagram(0, 0, .Some(2000), [reliable(0, 1)], [[9]]))
+    assert e.peers[0].acknowledgements.len() == 1
+    assert received_bytes(mut e).len() == 0
+}
+
+test "data handlers reject bad channel, state and size" {
+    let e = Engine.new(Config { peer_count: 2, instance_tag: 1, maximum_packet_size: 4 })?
+    let _ = fixture_connect(mut e, 0, fixture_addr(9000), 1, 0)
+    assert handle_send_reliable(mut e, 0, reliable(1, 1), [1]) is .Stop
+    assert handle_send_unreliable(mut e, 0, unreliable(1, 0, 1), [1]) is .Stop
+    assert handle_send_unsequenced(mut e, 0, unsequenced(1, 1), [1]) is .Stop
+    assert handle_send_reliable(mut e, 0, reliable(0, 1), [1, 2, 3, 4, 5]) is .Stop
+    assert handle_send_unreliable(mut e, 0, unreliable(0, 0, 1), [1, 2, 3, 4, 5]) is .Stop
+    assert handle_send_unsequenced(mut e, 0, unsequenced(0, 1), [1, 2, 3, 4, 5]) is .Stop
+
+    e.peers[1].address = fixture_addr(9001)
+    e.peers[1].channels = Vec.filled(1, Channel {})
+    change_state(mut e, 1, .Connecting)
+    assert handle_send_reliable(mut e, 1, reliable(0, 1), [1]) is .Stop
+    assert handle_send_unreliable(mut e, 1, unreliable(0, 0, 1), [1]) is .Stop
+    assert handle_send_unsequenced(mut e, 1, unsequenced(0, 1), [1]) is .Stop
+}
+
+test "ack without sent time abandons the rest of the datagram" {
+    let e1 = Engine.new(Config { peer_count: 1, instance_tag: 1 })?
+    let _ = fixture_connect(mut e1, 0, fixture_addr(9000), 1, 0)
+    let cmds: Vec<blenet.wire.Command> = [reliable(0, 1), unreliable(0, 1, 1)]
+    e1.receive(2000, fixture_addr(9000), fixture_datagram(0, 0, .None, cmds, [[0x61], [0x62]]))
+    assert received_bytes(mut e1) == [[0x61]]
+    assert e1.peers[0].acknowledgements.len() == 0
+
+    let e2 = Engine.new(Config { peer_count: 1, instance_tag: 2 })?
+    let _ = fixture_connect(mut e2, 0, fixture_addr(9000), 1, 0)
+    let cmds2: Vec<blenet.wire.Command> = [reliable(0, 1), unreliable(0, 1, 1)]
+    e2.receive(2000, fixture_addr(9000), fixture_datagram(0, 0, .Some(2000), cmds2, [[0x61], [0x62]]))
+    assert received_bytes(mut e2) == [[0x61], [0x62]]
+    assert e2.peers[0].acknowledgements.len() == 1
+}
+
+test "channels keep independent order" {
+    let server = Engine.new(Config { peer_count: 4, channel_limit: 2, instance_tag: 1 })?
+    let client = Engine.new(Config { peer_count: 1, channel_limit: 2, instance_tag: 2 })?
+    let link = fault_link_new(7, Faults { delay_ms: 5, jitter_ms: 10 })
+    let msgs: Vec<ReceivedMsg> = []
+
+    let id = client.connect(1000, fixture_addr(18002), 2, 0, 0x11223344)?
+    pump_fault_link(mut client, mut server, mut link, 1000, 1100, mut msgs)
+    assert client.peer_info(id)?.state == .Connected
+
+    for i in 0..8 {
+        client.send(id, 0, [i.to_u8()], .Reliable)?
+        client.send(id, 1, [(100 + i).to_u8()], .Reliable)?
+    }
+    pump_fault_link(mut client, mut server, mut link, 1101, 1400, mut msgs)
+
+    let ch0: Vec<u8> = []
+    let ch1: Vec<u8> = []
+    for i in 0..msgs.len() {
+        if msgs[i].channel == 0 { ch0.push(msgs[i].bytes[0]) }
+        if msgs[i].channel == 1 { ch1.push(msgs[i].bytes[0]) }
+    }
+    assert ch0 == [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8]
+    assert ch1 == [100u8, 101u8, 102u8, 103u8, 104u8, 105u8, 106u8, 107u8]
+}
+
+test "three deliveries end to end" {
+    let server = Engine.new(Config { peer_count: 4, channel_limit: 2, instance_tag: 1 })?
+    let client = Engine.new(Config { peer_count: 1, channel_limit: 2, instance_tag: 2 })?
+    let link = fault_link_new(3, Faults { delay_ms: 5 })
+    let msgs: Vec<ReceivedMsg> = []
+
+    let id = client.connect(1000, fixture_addr(18002), 2, 0, 0x55667788)?
+    pump_fault_link(mut client, mut server, mut link, 1000, 1100, mut msgs)
+
+    client.send(id, 0, [1u8, 2u8], .Reliable)?
+    client.send(id, 0, [3u8, 4u8], .Unreliable { unreliable_fragments: false })?
+    client.send(id, 1, [5u8, 6u8], .Unsequenced { unreliable_fragments: false })?
+    pump_fault_link(mut client, mut server, mut link, 1101, 1200, mut msgs)
+
+    assert msgs.len() == 3
+    let saw_rel = false
+    let saw_unrel = false
+    let saw_unseq = false
+    for i in 0..msgs.len() {
+        match msgs[i].delivery {
+            .Reliable => {
+                assert msgs[i].bytes == [1u8, 2u8]
+                saw_rel = true
+            },
+            .Unreliable { unreliable_fragments: false } => {
+                assert msgs[i].bytes == [3u8, 4u8]
+                saw_unrel = true
+            },
+            .Unsequenced { unreliable_fragments: false } => {
+                assert msgs[i].bytes == [5u8, 6u8]
+                saw_unseq = true
+            },
+            _ => assert false,
+        }
+    }
+    assert saw_rel && saw_unrel && saw_unseq
+}
