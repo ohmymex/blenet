@@ -1,11 +1,30 @@
 # Testing blenet
 
-Run from the package root with Blood 0.0.28. The default runner uses the VM for tape tests and native code for tests that read fixtures.
+Run from the repository root with Blood 0.0.28. The root is a workspace: the `blenet` library plus the `examples`, `bench` and `tools/interop/blenet_peer` members. Commands without a path cover all of them. The default runner uses the VM for tape tests and native code for tests that read fixtures.
 
 ```sh
 blood check
 blood lint
 blood test
+blood test --engine vm --skip-tag fs,native,sim,live
+```
+
+The Linux CI job runs these four commands and the [20-second fuzz pass](#fuzzing). The macOS and Windows jobs run the first three.
+
+## Test tags
+
+| Tag | Selects | Runner |
+|---|---|---|
+| `fs` | Tests that read fixtures, including the 21 recorded C sessions | native |
+| `native` | The 300-trial range coder property, which exceeds the VM byte cap | native |
+| `sim` | `Host` tests on `std.sim` SimNet | native |
+| `live` | `Host` tests on real UDP sockets | native |
+
+The VM refuses host effects, so `sim` and `live` tests run only natively. Untagged tests must pass on both runners. These two commands split the full suite by runner:
+
+```sh
+blood test --engine native --tag fs,native,sim,live
+blood test --engine vm --skip-tag fs,native,sim,live
 ```
 
 ## Engine
@@ -13,11 +32,7 @@ blood test
 ```sh
 blood test src/engine
 blood test --engine vm --skip-tag fs src/engine
-blood test --engine native --tag fs,native
-blood test --engine vm --skip-tag fs,native
 ```
-
-The last two commands split the full package by runner. Tests tagged `fs` read fixtures, including the 21 recorded C sessions. The `native` tag selects the 300-trial range coder property, which exceeds the VM byte cap.
 
 [TestNet](../src/engine/net_tests.blood) runs engines on a virtual clock. It advances to the next packet arrival or engine deadline. Its wire log records the time, direction and bytes of each send before the link applies loss, duplication and jitter.
 
@@ -79,6 +94,22 @@ The wire generator favors inputs up to 64 bytes so that short headers and trunca
 
 The wire targets ran together in 2 min 47 s. The range decoder ran separately in 23 min 44 s. Both runs used Blood 0.0.28 on macOS arm64.
 
+CI gives each fuzz target 20 seconds on the VM:
+
+```sh
+blood test --engine vm --fuzz 20s -k fuzz
+```
+
+The filter selects five targets. On 2026-12-31 the pass took 1 min 41 s on macOS arm64 with Blood 0.0.28 and ran these cases:
+
+| Target | Cases in 20 s |
+|---|---:|
+| Header and cursor | 10714 |
+| Command round trip | 11882 |
+| CRC32 | 46626 |
+| Range decoder | 2306 |
+| Hostile datagrams (engine) | 1847 |
+
 ## Replay a failure
 
 Copy the full `bt1_` token from the runner's `reduced` line, or `original` if shrinking found no smaller input. Keep spaces in the test name. Run the replay on the failing revision without paths, tags or `-k`.
@@ -88,3 +119,11 @@ blood test --engine vm --replay "$token"
 ```
 
 Save the failing bytes or fields in a regression test before changing the generator. A token depends on the test name and the order of tape draws.
+
+## Fetch check
+
+```sh
+sh tools/ci/fetch-check.sh "file://$PWD" --rev "$(git rev-parse HEAD)"
+```
+
+The script writes a consumer package to a temporary directory and runs `blood pkg lock` and `blood check` there. The consumer depends on `Dep { name: "blenet", source: .Git { url: URL, rev: SHA }, caps: [.Net, .Clock, .Random] }` and reads `blenet.UPSTREAM_COMMIT`. Use `--tag TAG` instead of `--rev SHA` for a release tag. Run it after changing `workspace.blood` or `package.blood`: a consumer reads the root `package.blood` as the library, and only a fetch from outside the workspace shows that it still loads. On 2026-12-31 it passed against a `file://` URL at commit `5cd7694`, the first workspace commit.
