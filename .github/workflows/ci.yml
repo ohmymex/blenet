@@ -47,9 +47,6 @@ jobs:
   blood-windows:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: windows-2025
-    # Blood support for Windows is experimental in 0.0.28. This job reports
-    # status without failing the run until the platform phase makes it required.
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v5
       - name: Install Blood
@@ -103,7 +100,6 @@ jobs:
   interop-harness-windows:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: windows-2025
-    continue-on-error: true
     defaults:
       run:
         shell: bash
