@@ -46,7 +46,7 @@ if [ "$IS_WINDOWS" -eq 1 ]; then
     CFLAGS="-O2 -Wall -Wextra -D_CRT_SECURE_NO_WARNINGS -D_WINSOCK_DEPRECATED_NO_WARNINGS"
     LDFLAGS="-lws2_32 -lwinmm"
     EXE=".exe"
-    TOOLS="enet_peer rc_vectors"
+    TOOLS="enet_peer relay rc_vectors"
     if [ -z "${AR:-}" ]; then
         if command -v ar >/dev/null 2>&1; then
             AR="ar"
@@ -61,40 +61,37 @@ else
     CFLAGS="-O2 -Wall -Wextra -DHAS_SOCKLEN_T -DHAS_POLL -DHAS_GETADDRINFO -DHAS_GETNAMEINFO -DHAS_FCNTL"
     LDFLAGS=""
     EXE=""
-    TOOLS="enet_peer record_vectors rc_vectors"
+    TOOLS="enet_peer relay record_vectors rc_vectors"
     AR="${AR:-ar}"
 fi
 
-OBJS=""
+set --
 for src in callbacks compress host list packet peer protocol "$PLAT_SRC"; do
     obj="$CC_OUT_DIR/obj/$src.o"
     # shellcheck disable=SC2086
     "$CC" $CFLAGS -I"$INC" -c "$CC_OUT_DIR/enet/$src.c" -o "$obj"
-    OBJS="$OBJS $obj"
+    set -- "$@" "$obj"
 done
 
 LIB=""
 if [ -n "$AR" ]; then
     LIB="$CC_OUT_DIR/bin/libenet.a"
     rm -f "$OUT_DIR/bin/libenet.a"
-    # shellcheck disable=SC2086
-    "$AR" rcs "$LIB" $OBJS
-    LINK_INPUTS="$LIB"
-else
-    LINK_INPUTS="$OBJS"
+    "$AR" rcs "$LIB" "$@"
+    set -- "$LIB"
 fi
 
 for tool in $TOOLS; do
     # shellcheck disable=SC2086
-    "$CC" $CFLAGS -I"$INC" "$CC_SCRIPT_DIR/$tool.c" $LINK_INPUTS $LDFLAGS -o "$CC_OUT_DIR/bin/$tool$EXE"
+    "$CC" $CFLAGS -I"$INC" "$CC_SCRIPT_DIR/$tool.c" "$@" $LDFLAGS -o "$CC_OUT_DIR/bin/$tool$EXE"
 done
 
 if [ "$IS_WINDOWS" -eq 1 ]; then
     if [ -n "$LIB" ]; then
-        echo "built libenet.a, enet_peer.exe, rc_vectors.exe in $OUT_DIR/bin"
+        echo "built libenet.a, enet_peer.exe, relay.exe, rc_vectors.exe in $OUT_DIR/bin"
     else
-        echo "built enet_peer.exe, rc_vectors.exe in $OUT_DIR/bin (no ar/llvm-ar found; skipped libenet.a)"
+        echo "built enet_peer.exe, relay.exe, rc_vectors.exe in $OUT_DIR/bin (no ar/llvm-ar found; skipped libenet.a)"
     fi
 else
-    echo "built libenet.a, enet_peer, record_vectors, rc_vectors in $OUT_DIR/bin"
+    echo "built libenet.a, enet_peer, relay, record_vectors, rc_vectors in $OUT_DIR/bin"
 fi
