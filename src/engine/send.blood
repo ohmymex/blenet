@@ -1,0 +1,174 @@
+namespace blenet
+
+priv const HEADER_SIZE: u32 = 4
+
+priv fn fragment_length_for(e: Engine, slot: u64) -> u32 {
+    let base = e.peers[slot].mtu - HEADER_SIZE - blenet.wire.command_size(blenet.wire.COMMAND_SEND_FRAGMENT).to_u32()
+    if !(e.config.checksum is .Off) { base - 4 } else { base }
+}
+
+priv fn check_outgoing_quota(e: Engine, len: u64) fails { Error } {
+    if len > e.config.outgoing_quota || e.queued_bytes > e.config.outgoing_quota - len {
+        fail .QueueFull
+    }
+}
+
+priv fn check_fragment_limit(e: Engine, slot: u64, len: u64) -> bool {
+    let frag_len = fragment_length_for(e, slot).to_u64()
+    if len <= frag_len { return true }
+    let count = (len - 1) / frag_len + 1
+    count <= blenet.wire.MAXIMUM_FRAGMENT_COUNT.to_u64()
+}
+
+/// Port of enet_peer_send (peer.c).
+@overflow(wrap)
+priv fn peer_send(mut e: Engine, slot: u64, channel: u8, packet: u32, delivery: Delivery) -> bool {
+    let data_len = e.packets[packet.to_u64()].data.len()
+    if e.peers[slot].state != .Connected ||
+       channel.to_u64() >= e.peers[slot].channels.len() ||
+       data_len > e.maximum_packet_size {
+        return false
+    }
+
+    let (is_reliable, is_unsequenced, is_unreliable_fragment) = match delivery {
+        .Reliable => (true, false, false),
+        .Unreliable { unreliable_fragments } => (false, false, unreliable_fragments),
+        .Unsequenced { unreliable_fragments } => (false, true, unreliable_fragments),
+    }
+
+    let ch = channel.to_u64()
+    let max_frag_len = fragment_length_for(e, slot).to_u64()
+    if data_len > max_frag_len {
+        let fragment_count = ((data_len - 1) / max_frag_len + 1).to_u32()
+        if fragment_count > blenet.wire.MAXIMUM_FRAGMENT_COUNT { return false }
+
+        // Matches peer.c:127: oversized unsequenced packets also take this branch.
+        let use_unreliable_frag = !is_reliable && is_unreliable_fragment &&
+            e.peers[slot].channels[ch].outgoing_unreliable_sequence_number < 0xFFFF
+        let cmd_num: u8 = if use_unreliable_frag {
+            blenet.wire.COMMAND_SEND_UNRELIABLE_FRAGMENT
+        } else {
+            blenet.wire.COMMAND_SEND_FRAGMENT
+        }
+        let ack = !use_unreliable_frag
+        let start_seq: u16 = if use_unreliable_frag {
+            e.peers[slot].channels[ch].outgoing_unreliable_sequence_number + 1
+        } else {
+            e.peers[slot].channels[ch].outgoing_reliable_sequence_number + 1
+        }
+
+        let fragments: Vec<u32> = Vec.with_capacity<u32>(fragment_count.to_u64())
+        let fragment_number: u32 = 0
+        let fragment_offset: u64 = 0
+        let frag_len = max_frag_len
+        while fragment_offset < data_len {
+            if data_len - fragment_offset < frag_len {
+                frag_len = data_len - fragment_offset
+            }
+            let payload = blenet.wire.Span { offset: 0, len: frag_len }
+            let frag = blenet.wire.Fragment {
+                start_sequence_number: start_seq,
+                fragment_count,
+                fragment_number,
+                total_length: data_len.to_u32(),
+                fragment_offset: fragment_offset.to_u32(),
+                payload,
+            }
+            let header = blenet.wire.CommandHeader {
+                command: cmd_num,
+                acknowledge: ack,
+                unsequenced: false,
+                channel_id: channel,
+                reliable_sequence_number: 0,
+            }
+            let body: blenet.wire.Body = if use_unreliable_frag {
+                .SendUnreliableFragment(frag)
+            } else {
+                .SendFragment(frag)
+            }
+            let index = outgoing_alloc(mut e, OutgoingCommand {
+                command: blenet.wire.Command { header, body },
+                packet,
+                fragment_offset: fragment_offset.to_u32(),
+                fragment_length: frag_len.to_u16(),
+            })
+            fragments.push(index)
+            fragment_number += 1
+            fragment_offset += frag_len
+        }
+
+        e.packets[packet.to_u64()].references += fragment_number
+        for i in 0..fragments.len() {
+            setup_outgoing_command(mut e, slot, fragments[i])
+        }
+        return true
+    }
+
+    let payload = blenet.wire.Span { offset: 0, len: data_len }
+    let command = if !is_reliable && is_unsequenced {
+        blenet.wire.Command {
+            header: blenet.wire.CommandHeader {
+                command: blenet.wire.COMMAND_SEND_UNSEQUENCED,
+                acknowledge: false,
+                unsequenced: true,
+                channel_id: channel,
+                reliable_sequence_number: 0,
+            },
+            body: .SendUnsequenced { unsequenced_group: 0, payload },
+        }
+    } else if is_reliable || e.peers[slot].channels[ch].outgoing_unreliable_sequence_number >= 0xFFFF {
+        blenet.wire.Command {
+            header: blenet.wire.CommandHeader {
+                command: blenet.wire.COMMAND_SEND_RELIABLE,
+                acknowledge: true,
+                unsequenced: false,
+                channel_id: channel,
+                reliable_sequence_number: 0,
+            },
+            body: .SendReliable { payload },
+        }
+    } else {
+        blenet.wire.Command {
+            header: blenet.wire.CommandHeader {
+                command: blenet.wire.COMMAND_SEND_UNRELIABLE,
+                acknowledge: false,
+                unsequenced: false,
+                channel_id: channel,
+                reliable_sequence_number: 0,
+            },
+            body: .SendUnreliable { unreliable_sequence_number: 0, payload },
+        }
+    }
+    let _ = queue_outgoing_command(mut e, slot, command, packet, 0, data_len.to_u16())
+    true
+}
+
+pub fn Engine.send(mut e: Engine, peer: PeerId, channel: u8, bytes: [u8], delivery: Delivery) fails { Error } {
+    let slot = resolve_peer(e, peer)?
+    if e.peers[slot].state != .Connected { fail .NotConnected }
+    if channel.to_u64() >= e.peers[slot].channels.len() { fail .InvalidChannel }
+    if bytes.len() > e.maximum_packet_size { fail .PacketTooLarge }
+    if !check_fragment_limit(e, slot, bytes.len()) { fail .PacketTooLarge }
+    check_outgoing_quota(e, bytes.len())?
+
+    let packet = packet_create(mut e, bytes)
+    let ok = peer_send(mut e, slot, channel, packet, delivery)
+    assert ok
+}
+
+/// Port of enet_host_broadcast (host.c).
+pub fn Engine.broadcast(mut e: Engine, channel: u8, bytes: [u8], delivery: Delivery) -> u64 fails { Error } {
+    if bytes.len() > e.maximum_packet_size { fail .PacketTooLarge }
+    check_outgoing_quota(e, bytes.len())?
+
+    let packet = packet_create(mut e, bytes)
+    let sent: u64 = 0
+    for slot in 0..e.peers.len() {
+        if e.peers[slot].state != .Connected { continue }
+        if peer_send(mut e, slot, channel, packet, delivery) { sent += 1 }
+    }
+    if e.packets[packet.to_u64()].references == 0 {
+        packet_destroy(mut e, packet)
+    }
+    sent
+}
