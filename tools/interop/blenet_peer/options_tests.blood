@@ -1,0 +1,54 @@
+namespace blenet_peer
+
+test "options follow enet_peer" {
+    let o = parse_options(["client", "127.0.0.1", "17300", "--crc", "--burst", "200", "--wait-ms", "35000", "--disconnect", "later"])?
+    assert o.role == .Client && o.port == 17300 && o.crc && !o.rc
+    assert o.burst == 200 && o.wait_ms == .Some(35000) && o.disconnect == .Later
+    assert (try parse_options(["server"])).is_err()
+    assert (try parse_options(["client", "127.0.0.1", "70000"])).is_err()
+}
+
+test "burst messages match the C harness" {
+    let m = burst_message(9)
+    assert m.len() == 3000 && m[0] == 0 && m[3] == 9 && m[4] == 51
+    assert burst_message(3).len() == 16 && burst_channel(3) == 1
+}
+
+test "echo keeps the C flag mask" {
+    assert echo_delivery(.Unreliable { unreliable_fragments: true }) == .Unreliable { unreliable_fragments: false }
+    assert echo_delivery(.Unsequenced { unreliable_fragments: true }) == .Unsequenced { unreliable_fragments: false }
+    assert packet_flags(.Reliable) == 1
+    assert packet_flags(.Unsequenced { unreliable_fragments: false }) == 2
+    assert packet_flags(.Unreliable { unreliable_fragments: true }) == 8
+    assert packet_flags(.Unreliable { unreliable_fragments: false }) == 0
+}
+
+test "burst check catches loss, duplicates and reordering" {
+    let ok = BurstCheck.new(4)
+    for i in 0..4 {
+        let idx = i.to_u32()
+        ok.record(burst_channel(idx), burst_message(idx))
+    }
+    assert ok.complete()
+    assert ok.line() == "burst=4/4 order=ok dup=0"
+
+    let dup = BurstCheck.new(4)
+    dup.record(0, burst_message(0))
+    dup.record(0, burst_message(2))
+    dup.record(0, burst_message(2))
+    assert !dup.complete()
+    assert dup.line() == "burst=2/4 order=ok dup=1"
+
+    let reord = BurstCheck.new(4)
+    reord.record(0, burst_message(2))
+    reord.record(0, burst_message(0))
+    assert !reord.complete()
+    assert reord.line() == "burst=2/4 order=bad dup=0"
+
+    let loss = BurstCheck.new(4)
+    loss.record(0, burst_message(0))
+    loss.record(1, burst_message(1))
+    loss.record(0, burst_message(2))
+    assert !loss.complete()
+    assert loss.line() == "burst=3/4 order=ok dup=0"
+}
