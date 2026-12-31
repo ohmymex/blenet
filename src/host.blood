@@ -5,7 +5,6 @@ pub struct Host {
     priv socket: std.os.Fd
     priv poller: std.sys.Poller
     priv tx: TxQueue
-    priv tx_sent: u64
     priv rx: std.bytes.Bytes
     priv poll_events: Vec<std.sys.PollEvent>
     priv local: std.sys.SocketAddr
@@ -61,7 +60,6 @@ pub fn Host.open(bind: std.sys.SocketAddr, config: Config) -> Host
         socket: move socket,
         poller: move poller,
         tx: TxQueue.new(),
-        tx_sent: 0,
         rx: std.bytes.Bytes.with_capacity(max_mtu),
         poll_events: Vec.with_capacity<std.sys.PollEvent>(8),
         local,

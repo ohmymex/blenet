@@ -16,21 +16,21 @@ test "host_random matches enet_host_random" {
 }
 
 test "wait_ms stays between 1 ms and the time left" {
-    assert wait_ms(1000, 1010, .None, false) == 10
-    assert wait_ms(1000, 1010, .Some(1004), false) == 4
-    assert wait_ms(1000, 1010, .Some(1000), false) == 1
-    assert wait_ms(1000, 1010, .Some(990), false) == 1
-    assert wait_ms(1000, 1010, .Some(5000), true) == 1
-    assert wait_ms(0xFFFFFFF0, 0x10, .Some(0x5), false) == 0x15
+    assert wait_ms(1000, 1010, .None) == 10
+    assert wait_ms(1000, 1010, .Some(1004)) == 4
+    assert wait_ms(1000, 1010, .Some(1000)) == 1
+    assert wait_ms(1000, 1010, .Some(990)) == 1
+    assert wait_ms(1000, 1010, .Some(5000)) == 10
+    assert wait_ms(0xFFFFFFF0, 0x10, .Some(0x5)) == 0x15
     assert clamp_timeout(0xFFFFFFFF) == TIME_OVERFLOW - 1
     assert clamp_timeout(5000) == 5000
 }
 
 priv fn io(kind: std.sys.IoKind) -> std.sys.IoError { std.sys.IoError { kind, path: "" } }
 
-test "socket errors map to the 5aa1b68 actions" {
-    assert send_action(io(.WouldBlock)) == .Keep
-    assert send_action(io(.Other { code: std.os.ENOBUFS })) == .Keep
+test "Host retries only interrupted sends and classifies receive errors" {
+    assert send_action(io(.WouldBlock)) == .Drop
+    assert send_action(io(.Other { code: std.os.ENOBUFS })) == .Drop
     assert send_action(io(.Other { code: std.os.EINTR })) == .Retry
     assert send_action(io(.Other { code: std.os.EHOSTUNREACH })) == .Drop
     assert send_action(io(.Denied)) == .Drop
@@ -240,41 +240,107 @@ test "stats count datagrams that reached the socket" {
 }
 
 @tag("sim", "native")
-test "blocked sends are kept in order for the next call" {
+test "WouldBlock cannot accumulate unreliable payloads beyond the outgoing quota" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
-        std.sim.Env.seed(3)
         sim_start()
-        let server = Host.open(sim_addr(40001), Config { peer_count: 4 })?
+        let sink = sink_open(40999)?
+        defer std.sys.Net.close_quiet(move sink)
+        let server = Host.open(sim_addr(40001), Config { peer_count: 1 })?
         defer { let _ = try server.close() }
-        let client = Host.open(sim_addr(40002), Config { peer_count: 1 })?
+        let client = Host.open(sim_addr(40002), Config { peer_count: 2, outgoing_quota: 16 })?
         defer { let _ = try client.close() }
-        let id = client.connect(sim_addr(40001), 2, 0)?
+        let id = client.connect(server.local_addr(), 1, 0)?
         let _ = pump(mut client, mut server, 1100)?
-        std.sim.Env.set_net_faults(std.sim.NetFaults { eagain_one_in: 2 })
+        let before = client.stats()
 
-        let received: Vec<u8> = []
-        for i in 0..50 {
-            let payload: Vec<u8> = Vec.filled(16, i.to_u8())
+        std.sim.Env.set_net_faults(std.sim.NetFaults { eagain_one_in: 1 })
+        for i in 0..100 {
+            let payload = Vec.filled(16, i.to_u8())
             client.send(id, 0, payload, .Unreliable { unreliable_fragments: false })?
-            while client.service(0)? is .Some(_) {}
-            while server.service(0)? is .Some(ev) {
-                if ev is .Received { bytes, .. } { received.push(bytes[0]) }
-            }
-            advance_ms(1)
+            // disconnect_now flushes every peer and releases the other peer's packet quota.
+            let transient = client.connect(sim_addr(40999), 1, 0)?
+            client.disconnect_now(transient, 1)?
         }
-        // Drain any datagram still queued behind EAGAIN after the last send.
-        for _ in 0..200 {
-            while client.service(0)? is .Some(_) {}
-            while server.service(0)? is .Some(ev) {
-                if ev is .Received { bytes, .. } { received.push(bytes[0]) }
-            }
-            advance_ms(1)
-        }
-        assert received.len() == 50
-        for i in 0..50 {
-            assert received[i] == i.to_u8()
-        }
-        assert client.stats().sent_datagrams == server.stats().received_datagrams
+        std.sim.Env.set_net_faults(std.sim.NetFaults {})
+        client.flush()
+        let got = pump(mut client, mut server, 1200)?
+        assert got.b.is_empty()
+        assert sink_read(sink)?.is_empty()
+        assert client.stats().sent_datagrams == before.sent_datagrams
+        assert client.stats().sent_bytes == before.sent_bytes
+        assert client.stats().send_failures == 200
+        assert client.last_send_error() is .Some(err) && err.kind is .WouldBlock
+        client.send(id, 0, [0xFF], .Reliable)?
+        let recovered = pump(mut client, mut server, 1300)?
+        assert received_payloads(recovered.b, 0) == [[0xFFu8]]
+    }
+}
+
+@tag("sim", "native")
+test "reset_peer cancels a CONNECT lost to WouldBlock" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        sim_start()
+        let sink = sink_open(40999)?
+        defer std.sys.Net.close_quiet(move sink)
+        let h = Host.open(sim_addr(40002), Config { peer_count: 1 })?
+        defer { let _ = try h.close() }
+        let id = h.connect(sim_addr(40999), 1, 0)?
+        std.sim.Env.set_net_faults(std.sim.NetFaults { eagain_one_in: 1 })
+        h.flush()
+        h.reset_peer(id)?
+        std.sim.Env.set_net_faults(std.sim.NetFaults {})
+        h.flush()
+        assert h.service(600)? is .None
+        assert sink_read(sink)?.is_empty()
+        assert h.stats().sent_datagrams == 0 && h.stats().send_failures == 1
+        assert h.last_send_error() is .Some(err) && err.kind is .WouldBlock
+    }
+}
+
+@tag("sim", "native")
+test "a CONNECT lost to WouldBlock waits for its retransmission timer" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        sim_start()
+        let sink = sink_open(40999)?
+        defer std.sys.Net.close_quiet(move sink)
+        let h = Host.open(sim_addr(40002), Config { peer_count: 1 })?
+        defer { let _ = try h.close() }
+        let _ = h.connect(sim_addr(40999), 1, 0)?
+        std.sim.Env.set_net_faults(std.sim.NetFaults { eagain_one_in: 1 })
+        assert h.service(0)? is .None
+        std.sim.Env.set_net_faults(std.sim.NetFaults {})
+        assert h.service(499)? is .None
+        assert sink_read(sink)?.is_empty()
+        assert h.service(1)? is .None
+        let got = sink_read(sink)?
+        assert got.len() == 1
+        let _ = connect_id_of(got[0])
+        assert h.stats().sent_datagrams == 1 && h.stats().send_failures == 1
+    }
+}
+
+@tag("sim", "native")
+test "ENOBUFS drops only the affected datagram in a batch" {
+    provide {
+        std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+        std.sim.SimRandom, RefusePort40999(std.os.ENOBUFS),
+    } {
+        sim_start()
+        let sink = sink_open(40001)?
+        defer std.sys.Net.close_quiet(move sink)
+        let h = Host.open(sim_addr(40002), Config { peer_count: 2 })?
+        defer { let _ = try h.close() }
+        let _ = h.connect(sim_addr(40999), 1, 0)?
+        let _ = h.connect(sim_addr(40001), 1, 0)?
+        h.flush()
+        let sent = sink_read(sink)?
+        assert sent.len() == 1
+        assert h.stats().sent_bytes == sent[0].len() && h.stats().sent_datagrams == 1
+        assert h.stats().send_failures == 1
+        assert h.last_send_error() is .Some(err) && err.kind == .Other { code: std.os.ENOBUFS }
+        assert h.service(500)? is .None
+        assert sink_read(sink)?.len() == 1
+        assert h.stats().send_failures == 2
     }
 }
 
@@ -367,7 +433,7 @@ test "tokio-enet 0.3.0: a failed send counts as packet loss" {
 
 @tag("sim", "native")
 test "an unreachable peer does not stop service for others" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, RefusePort40999 } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, RefusePort40999(std.os.EHOSTUNREACH) } {
         sim_start()
         let server = Host.open(sim_addr(40001), Config { peer_count: 4 })?
         defer { let _ = try server.close() }

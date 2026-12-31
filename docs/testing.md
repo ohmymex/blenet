@@ -46,6 +46,12 @@ blood test --engine vm --skip-tag fs,native,sim,live
 
 Host SimNet tests are tagged `sim, native` and real-socket tests are tagged `live, native`. The untagged tests in `src/host_tests.blood` cover the pure helpers (`now_ms_from_ns`, `host_random`, `wait_ms`, `send_action`, `recv_action`) and also run in the VM command above.
 
+The [Host tests](../src/host_tests.blood) force `WouldBlock` with `eagain_one_in: 1`. The client has a 16-byte quota. In each of 100 iterations it queues a 16-byte unreliable payload and calls `disconnect_now` on a second peer. Each disconnect flushes both peers. The test checks that all 200 sends fail, that none of the 1600 payload bytes reach the server after the socket recovers, and that a fresh reliable send succeeds.
+
+Two tests drop the first CONNECT. After `reset_peer` the socket stays silent past the retransmission deadline. With the peer still active, the first retry arrives at 500 ms. A separate test injects `ENOBUFS` on port 40999 and checks that the next datagram in the same flush reaches port 40001. Only successful sends count toward `sent_datagrams` and `sent_bytes`.
+
+C ENet also discards a datagram on `EWOULDBLOCK`. Its [Unix socket code](https://github.com/lsalzman/enet/blob/5aa1b68/unix.c#L468-L474) returns 0, so the [send loop](https://github.com/lsalzman/enet/blob/5aa1b68/protocol.c#L1729-L1737) increments `totalSentPackets`. On `ENOBUFS` the C loop returns -1. [blenet](../src/host_loop.blood) counts both errors in `send_failures` and keeps serving the other peers.
+
 Each SimNet test provides `std.sim.SimTapeStore`, `std.sim.SimClockStore`, `std.sim.SimNetStore`, `std.sim.NetEnv` and `std.sim.SimRandom`, then calls `sim_start`, which moves the virtual clock to 1000 ms because ENet treats time 0 as unset. The helpers are in [host_fixtures_tests.blood](../src/host_fixtures_tests.blood):
 
 | Helper | Use |
@@ -58,7 +64,7 @@ Each SimNet test provides `std.sim.SimTapeStore`, `std.sim.SimClockStore`, `std.
 | `received_payloads(events, channel)` | The payloads of the `Received` events on one channel. |
 | `connect_id_of(datagram)` | The connect ID in a CONNECT datagram. |
 
-On 2026-12-31 on macOS arm64 with Blood 0.0.28, all three live loopback tests passed without changing `send_action` or `recv_action`: a 5000-byte reliable exchange and disconnect completed over `127.0.0.1`, connecting to a closed port kept the active peer connected, and a 5000-byte datagram sent to a real UDP socket was discarded while the following 4-byte datagram arrived intact.
+On 2026-12-31 on macOS arm64 with Blood 0.0.28, three [live loopback tests](../src/host_live_tests.blood) passed: a 5000-byte reliable exchange and disconnect completed over `127.0.0.1`, connecting to a closed port kept the active peer connected, and a 5000-byte datagram sent to a real UDP socket was discarded while the following 4-byte datagram arrived intact.
 
 [TestNet](../src/engine/net_tests.blood) runs engines on a virtual clock. It advances to the next packet arrival or engine deadline. Its wire log records the time, direction and bytes of each send before the link applies loss, duplication and jitter.
 

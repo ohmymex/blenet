@@ -104,10 +104,10 @@ layer FailSentTime5000: std.sys.Net needs { std.sys.Net } {
     ..
 }
 
-layer RefusePort40999: std.sys.Net needs { std.sys.Net } {
+priv layer RefusePort40999(code: i32): std.sys.Net needs { std.sys.Net } {
     fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
         if addr.port() == 40999 {
-            fail std.sys.IoError { kind: .Other { code: std.os.EHOSTUNREACH }, path: "" }
+            fail std.sys.IoError { kind: .Other { code }, path: "" }
         }
         std.sys.Net.send_to(fd, addr, bytes)?
     }
