@@ -144,6 +144,14 @@ priv fn process_incoming_body(
                 let .Some(slot) = slot_opt else { break }
                 handle_send_unsequenced(mut e, slot, cmd, body[payload.offset..payload.offset + payload.len])
             },
+            .SendFragment(f) => {
+                let .Some(slot) = slot_opt else { break }
+                handle_send_fragment(mut e, slot, cmd, body[f.payload.offset..f.payload.offset + f.payload.len])
+            },
+            .SendUnreliableFragment(f) => {
+                let .Some(slot) = slot_opt else { break }
+                handle_send_unreliable_fragment(mut e, slot, cmd, body[f.payload.offset..f.payload.offset + f.payload.len])
+            },
             _ => Handled.Stop,
         }
         if handled is .Stop { break }

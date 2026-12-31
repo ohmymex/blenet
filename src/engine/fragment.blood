@@ -1,0 +1,143 @@
+namespace blenet
+
+@overflow(wrap)
+priv fn fragment_in_window(seq: u16, incoming: u16) -> bool {
+    let window = seq.to_u32() / RELIABLE_WINDOW_SIZE.to_u32()
+    let current = incoming.to_u32() / RELIABLE_WINDOW_SIZE.to_u32()
+    if seq < incoming { window += RELIABLE_WINDOWS.to_u32() }
+    window >= current && window < current + FREE_RELIABLE_WINDOWS.to_u32() - 1
+}
+
+@overflow(wrap)
+priv fn fragment_fits(f: blenet.wire.Fragment, length: u64, maximum: u64) -> bool {
+    f.fragment_count <= blenet.wire.MAXIMUM_FRAGMENT_COUNT &&
+    f.fragment_number < f.fragment_count &&
+    f.total_length.to_u64() <= maximum &&
+    f.total_length >= f.fragment_count &&
+    f.fragment_offset < f.total_length &&
+    length <= (f.total_length - f.fragment_offset).to_u64()
+}
+
+@overflow(wrap)
+priv fn store_fragment(mut start: IncomingCommand, f: blenet.wire.Fragment, payload: [u8]) -> bool {
+    let word = (f.fragment_number / 32).to_u64()
+    let bit = 1u32 << (f.fragment_number % 32)
+    if (start.fragments[word] & bit) != 0 { return false }
+    start.fragments_remaining -= 1
+    start.fragments[word] |= bit
+    start.data.copy_from_slice(f.fragment_offset.to_u64(), payload, 0, payload.len())
+    start.fragments_remaining == 0
+}
+
+/// Port of enet_protocol_handle_send_fragment (protocol.c).
+priv fn handle_send_fragment(
+    mut e: Engine, slot: u64, command: blenet.wire.Command, payload: [u8],
+) -> Handled {
+    let channel = command.header.channel_id
+    let ch = channel.to_u64()
+    let state = e.peers[slot].state
+    if ch >= e.peers[slot].channels.len() || (state != .Connected && state != .DisconnectLater) {
+        return .Stop
+    }
+    if payload.is_empty() || payload.len() > e.maximum_packet_size { return .Stop }
+
+    let .SendFragment(f) = command.body else { return .Stop }
+    let seq = f.start_sequence_number
+    let incoming = e.peers[slot].channels[ch].incoming_reliable_sequence_number
+    if !fragment_in_window(seq, incoming) { return .Continue }
+    if !fragment_fits(f, payload.len(), e.maximum_packet_size) { return .Stop }
+
+    let list = e.peers[slot].channels[ch].incoming_reliable_commands
+    let current = list_prev(e.incoming_links, list, NIL)
+    let start = NIL
+    while current != NIL {
+        let index = current
+        current = list_prev(e.incoming_links, list, current)
+        let i = index.to_u64()
+        let entry = e.incoming[i].reliable_sequence_number
+        if seq >= incoming {
+            if entry < incoming { continue }
+        } else if entry >= incoming { break }
+        if entry > seq { continue }
+        if entry < seq { break }
+        if e.incoming[i].command.header.command != blenet.wire.COMMAND_SEND_FRAGMENT ||
+           e.incoming[i].data.len() != f.total_length.to_u64() ||
+           e.incoming[i].fragment_count != f.fragment_count {
+            return .Stop
+        }
+        start = index
+        break
+    }
+
+    if start == NIL {
+        // The queue tracks the first sequence. The ACK still uses this fragment's sequence.
+        let first = command
+        first.header.reliable_sequence_number = seq
+        let queued = queue_incoming_command(mut e, slot, first, [], f.total_length.to_u64(), .Reliable, f.fragment_count)
+        let .Command(index) = queued else { return .Stop }
+        start = index
+    }
+    if store_fragment(mut e.incoming[start.to_u64()], f, payload) {
+        dispatch_incoming_reliable_commands(mut e, slot, channel, NIL)
+    }
+    .Continue
+}
+
+/// Port of enet_protocol_handle_send_unreliable_fragment (protocol.c).
+priv fn handle_send_unreliable_fragment(
+    mut e: Engine, slot: u64, command: blenet.wire.Command, payload: [u8],
+) -> Handled {
+    let channel = command.header.channel_id
+    let ch = channel.to_u64()
+    let state = e.peers[slot].state
+    if ch >= e.peers[slot].channels.len() || (state != .Connected && state != .DisconnectLater) {
+        return .Stop
+    }
+    if payload.is_empty() || payload.len() > e.maximum_packet_size { return .Stop }
+
+    let .SendUnreliableFragment(f) = command.body else { return .Stop }
+    let reliable_seq = command.header.reliable_sequence_number
+    let seq = f.start_sequence_number
+    let incoming = e.peers[slot].channels[ch].incoming_reliable_sequence_number
+    if !fragment_in_window(reliable_seq, incoming) { return .Continue }
+    if reliable_seq == incoming && seq <= e.peers[slot].channels[ch].incoming_unreliable_sequence_number {
+        return .Continue
+    }
+    if !fragment_fits(f, payload.len(), e.maximum_packet_size) { return .Stop }
+
+    let list = e.peers[slot].channels[ch].incoming_unreliable_commands
+    let current = list_prev(e.incoming_links, list, NIL)
+    let start = NIL
+    while current != NIL {
+        let index = current
+        current = list_prev(e.incoming_links, list, current)
+        let i = index.to_u64()
+        let entry = e.incoming[i].reliable_sequence_number
+        if reliable_seq >= incoming {
+            if entry < incoming { continue }
+        } else if entry >= incoming { break }
+        if entry < reliable_seq { break }
+        if entry > reliable_seq { continue }
+        let unrel = e.incoming[i].unreliable_sequence_number
+        if unrel > seq { continue }
+        if unrel < seq { break }
+        if e.incoming[i].command.header.command != blenet.wire.COMMAND_SEND_UNRELIABLE_FRAGMENT ||
+           e.incoming[i].data.len() != f.total_length.to_u64() ||
+           e.incoming[i].fragment_count != f.fragment_count {
+            return .Stop
+        }
+        start = index
+        break
+    }
+
+    if start == NIL {
+        let delivery = Delivery.Unreliable { unreliable_fragments: true }
+        let queued = queue_incoming_command(mut e, slot, command, [], f.total_length.to_u64(), delivery, f.fragment_count)
+        let .Command(index) = queued else { return .Stop }
+        start = index
+    }
+    if store_fragment(mut e.incoming[start.to_u64()], f, payload) {
+        dispatch_incoming_unreliable_commands(mut e, slot, channel, NIL)
+    }
+    .Continue
+}
