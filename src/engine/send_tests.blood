@@ -1,0 +1,309 @@
+namespace blenet
+
+@derive(Eq, Show)
+priv struct SendSnapshot {
+    reliable_seqs: Vec<u16>
+    unreliable_seqs: Vec<u16>
+    outgoing_send_reliable_len: u64
+    outgoing_commands_len: u64
+    outgoing_data_total: u32
+    outgoing_unsequenced_group: u16
+    total_queued: u32
+    queued_bytes: u64
+    live_packets: u64
+}
+
+priv fn list_len(links: Vec<Link>, l: List) -> u64 {
+    let count: u64 = 0
+    let cur = list_begin(l)
+    while cur != NIL {
+        count += 1
+        cur = list_next(links, l, cur)
+    }
+    count
+}
+
+priv fn push_list_indices(links: Vec<Link>, l: List, mut out: Vec<u32>) {
+    let cur = list_begin(l)
+    while cur != NIL {
+        out.push(cur)
+        cur = list_next(links, l, cur)
+    }
+}
+
+priv fn queued_commands(e: Engine, slot: u64) -> Vec<OutgoingCommand> {
+    let indices: Vec<u32> = []
+    push_list_indices(e.outgoing_links, e.peers[slot].outgoing_send_reliable_commands, mut indices)
+    push_list_indices(e.outgoing_links, e.peers[slot].outgoing_commands, mut indices)
+    // Insertion sort by queue_time keeps the C setup order across both queues.
+    let i: u64 = 1
+    while i < indices.len() {
+        let key = indices[i]
+        let key_time = e.outgoing[key.to_u64()].queue_time
+        let j = i
+        while j > 0 && time_greater(e.outgoing[indices[j - 1].to_u64()].queue_time, key_time) {
+            indices[j] = indices[j - 1]
+            j -= 1
+        }
+        indices[j] = key
+        i += 1
+    }
+    let out: Vec<OutgoingCommand> = []
+    for k in 0..indices.len() {
+        out.push(e.outgoing[indices[k].to_u64()].clone())
+    }
+    out
+}
+
+priv fn live_packet_count(e: Engine) -> u64 {
+    let total = e.packets.len()
+    let free = e.packet_free.len()
+    total - free
+}
+
+priv fn snapshot(e: Engine, slot: u64) -> SendSnapshot {
+    let reliable_seqs: Vec<u16> = []
+    let unreliable_seqs: Vec<u16> = []
+    for ch in 0..e.peers[slot].channels.len() {
+        reliable_seqs.push(e.peers[slot].channels[ch].outgoing_reliable_sequence_number)
+        unreliable_seqs.push(e.peers[slot].channels[ch].outgoing_unreliable_sequence_number)
+    }
+    SendSnapshot {
+        reliable_seqs: move reliable_seqs,
+        unreliable_seqs: move unreliable_seqs,
+        outgoing_send_reliable_len: list_len(e.outgoing_links, e.peers[slot].outgoing_send_reliable_commands),
+        outgoing_commands_len: list_len(e.outgoing_links, e.peers[slot].outgoing_commands),
+        outgoing_data_total: e.peers[slot].outgoing_data_total,
+        outgoing_unsequenced_group: e.peers[slot].outgoing_unsequenced_group,
+        total_queued: e.total_queued,
+        queued_bytes: e.queued_bytes,
+        live_packets: live_packet_count(e),
+    }
+}
+
+test "80000 bytes split into 59 reliable fragments of 1364" {
+    let e = Engine.new(Config { peer_count: 1, instance_tag: 1 })?
+    let id = fixture_connect(mut e, 0, fixture_addr(9000), 2, 0)
+    let big: Vec<u8> = Vec.filled(80000, 7u8)
+    e.send(id, 0, big, .Reliable)?
+    let cmds = queued_commands(e, 0)
+    assert cmds.len() == 59
+    assert cmds[0].fragment_length == 1364
+    assert cmds[58].fragment_length == 888
+    assert cmds[58].fragment_offset == 58 * 1364
+    assert cmds[0].reliable_sequence_number == 1
+    assert cmds[58].reliable_sequence_number == 59
+    assert e.packets[cmds[0].packet.to_u64()].references == 59
+    assert cmds[0].command.header.command == blenet.wire.COMMAND_SEND_FRAGMENT
+    assert cmds[0].command.header.acknowledge
+    assert cmds[0].command.body is .SendFragment(_)
+}
+
+test "a refused send leaves no trace" {
+    let e = Engine.new(Config { peer_count: 1, instance_tag: 1, outgoing_quota: 1000 })?
+    let id = fixture_connect(mut e, 0, fixture_addr(9000), 1, 0)
+    let first: Vec<u8> = Vec.filled(600, 1u8)
+    e.send(id, 0, first, .Reliable)?
+    let before = snapshot(e, 0)
+    let big: Vec<u8> = Vec.filled(3000, 2u8)
+    assert (try e.send(id, 0, big, .Reliable)).err() == .Some(Error.QueueFull)
+    assert (try e.send(id, 1, first, .Reliable)).err() == .Some(Error.InvalidChannel)
+    assert snapshot(e, 0) == before
+}
+
+test "small reliable is one SEND_RELIABLE" {
+    let e = Engine.new(Config { peer_count: 1, instance_tag: 1 })?
+    let id = fixture_connect(mut e, 0, fixture_addr(9000), 2, 0)
+    let payload: Vec<u8> = Vec.filled(13, 0x41u8)
+    e.send(id, 0, payload, .Reliable)?
+    let cmds = queued_commands(e, 0)
+    assert cmds.len() == 1
+    assert cmds[0].command.header.command == blenet.wire.COMMAND_SEND_RELIABLE
+    assert cmds[0].command.header.acknowledge
+    assert !cmds[0].command.header.unsequenced
+    assert cmds[0].command.header.channel_id == 0
+    assert cmds[0].reliable_sequence_number == 1
+    assert cmds[0].unreliable_sequence_number == 0
+    assert cmds[0].fragment_length == 13
+    assert cmds[0].fragment_offset == 0
+    assert e.peers[0].outgoing_data_total == 19
+}
+
+test "unreliable restarts at 1 after a reliable" {
+    let e = Engine.new(Config { peer_count: 1, instance_tag: 1 })?
+    let id = fixture_connect(mut e, 0, fixture_addr(9000), 1, 0)
+    let p: Vec<u8> = [1u8, 2u8, 3u8]
+    e.send(id, 0, p, .Unreliable { unreliable_fragments: false })?
+    e.send(id, 0, p, .Unreliable { unreliable_fragments: false })?
+    e.send(id, 0, p, .Reliable)?
+    e.send(id, 0, p, .Unreliable { unreliable_fragments: false })?
+    let cmds = queued_commands(e, 0)
+    assert cmds.len() == 4
+    assert cmds[0].reliable_sequence_number == 0 && cmds[0].unreliable_sequence_number == 1
+    assert cmds[1].reliable_sequence_number == 0 && cmds[1].unreliable_sequence_number == 2
+    assert cmds[2].reliable_sequence_number == 1 && cmds[2].unreliable_sequence_number == 0
+    assert cmds[3].reliable_sequence_number == 1 && cmds[3].unreliable_sequence_number == 1
+}
+
+test "unreliable becomes reliable when the unreliable counter is 0xFFFF" {
+    let e = Engine.new(Config { peer_count: 1, instance_tag: 1 })?
+    let id = fixture_connect(mut e, 0, fixture_addr(9000), 1, 0)
+    e.peers[0].channels[0].outgoing_unreliable_sequence_number = 0xFFFF
+    let p: Vec<u8> = [9u8]
+    e.send(id, 0, p, .Unreliable { unreliable_fragments: false })?
+    let cmds = queued_commands(e, 0)
+    assert cmds.len() == 1
+    assert cmds[0].command.header.command == blenet.wire.COMMAND_SEND_RELIABLE
+    assert cmds[0].command.header.acknowledge
+    assert cmds[0].reliable_sequence_number == 1
+    assert cmds[0].unreliable_sequence_number == 0
+}
+
+test "unsequenced uses the peer group" {
+    let e = Engine.new(Config { peer_count: 1, instance_tag: 1 })?
+    let id = fixture_connect(mut e, 0, fixture_addr(9000), 1, 0)
+    let p: Vec<u8> = [5u8, 6u8]
+    e.send(id, 0, p, .Unsequenced { unreliable_fragments: false })?
+    e.send(id, 0, p, .Unsequenced { unreliable_fragments: false })?
+    let cmds = queued_commands(e, 0)
+    assert cmds.len() == 2
+    assert cmds[0].command.header.command == blenet.wire.COMMAND_SEND_UNSEQUENCED
+    assert cmds[0].command.header.unsequenced
+    assert !cmds[0].command.header.acknowledge
+    assert cmds[0].reliable_sequence_number == 0 && cmds[0].unreliable_sequence_number == 0
+    assert cmds[1].reliable_sequence_number == 0 && cmds[1].unreliable_sequence_number == 0
+    assert cmds[0].command.body is .SendUnsequenced { unsequenced_group: 1, .. }
+    assert cmds[1].command.body is .SendUnsequenced { unsequenced_group: 2, .. }
+}
+
+test "5000 bytes become 4 fragments, 4 with a checksum" {
+    let plain = Engine.new(Config { peer_count: 1, instance_tag: 1 })?
+    let pid = fixture_connect(mut plain, 0, fixture_addr(9000), 1, 0)
+    let data: Vec<u8> = Vec.filled(5000, 3u8)
+    plain.send(pid, 0, data, .Reliable)?
+    let pcmds = queued_commands(plain, 0)
+    assert pcmds.len() == 4
+    assert pcmds[0].fragment_length == 1364
+    assert pcmds[1].fragment_length == 1364
+    assert pcmds[2].fragment_length == 1364
+    assert pcmds[3].fragment_length == 908
+
+    let checked = Engine.new(Config { peer_count: 1, instance_tag: 2, checksum: .Crc32 })?
+    let cid = fixture_connect(mut checked, 0, fixture_addr(9001), 1, 0)
+    checked.send(cid, 0, data, .Reliable)?
+    let ccmds = queued_commands(checked, 0)
+    assert ccmds.len() == 4
+    assert ccmds[0].fragment_length == 1360
+    assert ccmds[1].fragment_length == 1360
+    assert ccmds[2].fragment_length == 1360
+    assert ccmds[3].fragment_length == 920
+}
+
+test "unreliable fragments share one unreliable number and the last reliable one" {
+    let e = Engine.new(Config { peer_count: 1, instance_tag: 1 })?
+    let id = fixture_connect(mut e, 0, fixture_addr(9000), 1, 0)
+    let small: Vec<u8> = [1u8]
+    e.send(id, 0, small, .Reliable)?
+    let data: Vec<u8> = Vec.filled(5000, 4u8)
+    e.send(id, 0, data, .Unreliable { unreliable_fragments: true })?
+    let cmds = queued_commands(e, 0)
+    assert cmds.len() == 5
+    for i in 1..5 {
+        assert cmds[i].command.header.command == blenet.wire.COMMAND_SEND_UNRELIABLE_FRAGMENT
+        assert !cmds[i].command.header.acknowledge
+        assert cmds[i].reliable_sequence_number == 1
+        assert cmds[i].unreliable_sequence_number == 1
+        if cmds[i].command.body is .SendUnreliableFragment(f) {
+            assert f.start_sequence_number == 1
+            assert f.fragment_count == 4
+            assert f.fragment_number == (i - 1).to_u32()
+            assert f.total_length == 5000
+        } else {
+            assert false
+        }
+    }
+}
+
+test "oversized unsequenced takes the fragment path" {
+    let e = Engine.new(Config { peer_count: 1, instance_tag: 1 })?
+    let id = fixture_connect(mut e, 0, fixture_addr(9000), 3, 0)
+    let data: Vec<u8> = Vec.filled(5000, 8u8)
+
+    e.send(id, 0, data, .Unsequenced { unreliable_fragments: false })?
+    e.send(id, 1, data, .Unsequenced { unreliable_fragments: true })?
+    e.peers[0].channels[2].outgoing_unreliable_sequence_number = 0xFFFF
+    e.send(id, 2, data, .Unsequenced { unreliable_fragments: true })?
+
+    let cmds = queued_commands(e, 0)
+    assert cmds.len() == 12
+    for i in 0..4 {
+        assert cmds[i].command.header.command == blenet.wire.COMMAND_SEND_FRAGMENT
+        assert cmds[i].command.header.acknowledge
+    }
+    for i in 4..8 {
+        assert cmds[i].command.header.command == blenet.wire.COMMAND_SEND_UNRELIABLE_FRAGMENT
+        assert !cmds[i].command.header.acknowledge
+    }
+    for i in 8..12 {
+        assert cmds[i].command.header.command == blenet.wire.COMMAND_SEND_FRAGMENT
+        assert cmds[i].command.header.acknowledge
+    }
+}
+
+test "send checks state and size" {
+    let e = Engine.new(Config { peer_count: 2, instance_tag: 1, maximum_packet_size: 100 })?
+    e.peers[0].address = fixture_addr(9000)
+    e.peers[0].channels = Vec.filled(1, Channel {})
+    change_state(mut e, 0, .Connecting)
+    let connecting_id = peer_id_of(e, 0)
+    let connected_id = fixture_connect(mut e, 1, fixture_addr(9001), 1, 0)
+    let ok_data: Vec<u8> = Vec.filled(100, 1u8)
+    let too_big: Vec<u8> = Vec.filled(101, 1u8)
+    assert (try e.send(connecting_id, 0, ok_data, .Reliable)).err() == .Some(Error.NotConnected)
+    assert (try e.send(connected_id, 0, too_big, .Reliable)).err() == .Some(Error.PacketTooLarge)
+    e.send(connected_id, 0, ok_data, .Reliable)?
+    assert e.queued_bytes == 100
+}
+
+test "send copies the source buffer" {
+    let e = Engine.new(Config { peer_count: 1, instance_tag: 1 })?
+    let id = fixture_connect(mut e, 0, fixture_addr(9000), 1, 0)
+    let src: Vec<u8> = [10u8, 20u8, 30u8]
+    e.send(id, 0, src, .Reliable)?
+    src[0] = 99u8
+    let cmds = queued_commands(e, 0)
+    assert e.packets[cmds[0].packet.to_u64()].data == [10u8, 20u8, 30u8]
+}
+
+test "broadcast shares one packet among connected peers" {
+    let e = Engine.new(Config { peer_count: 5, instance_tag: 1 })?
+    let id0 = fixture_connect(mut e, 0, fixture_addr(9000), 2, 0)
+    let id1 = fixture_connect(mut e, 1, fixture_addr(9001), 2, 0)
+    let id2 = fixture_connect(mut e, 2, fixture_addr(9002), 2, 0)
+    let _id3 = fixture_connect(mut e, 3, fixture_addr(9003), 1, 0)
+    e.peers[4].address = fixture_addr(9004)
+    e.peers[4].channels = Vec.filled(2, Channel {})
+    change_state(mut e, 4, .Connecting)
+
+    let data: Vec<u8> = Vec.filled(50, 0x22u8)
+    let sent = e.broadcast(1, data, .Reliable)?
+    assert sent == 3
+    assert e.queued_bytes == 50
+    assert live_packet_count(e) == 1
+    let p = queued_commands(e, 0)[0].packet
+    assert e.packets[p.to_u64()].references == 3
+    assert queued_commands(e, 1)[0].packet == p
+    assert queued_commands(e, 2)[0].packet == p
+    assert queued_commands(e, 3).len() == 0
+
+    e.reset_peer(id0)?
+    e.reset_peer(id1)?
+    e.reset_peer(id2)?
+    assert e.queued_bytes == 0
+    assert live_packet_count(e) == 0
+
+    let none_sent = e.broadcast(1, data, .Reliable)?
+    assert none_sent == 0
+    assert e.queued_bytes == 0
+    assert live_packet_count(e) == 0
+}

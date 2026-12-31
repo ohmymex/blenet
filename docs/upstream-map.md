@@ -59,5 +59,7 @@ blenet follows `lsalzman/enet` commit `5aa1b68` (2026-12-21, version 1.3.18 plus
 | `enet_protocol_notify_disconnect` | `protocol.c` | `blenet.notify_disconnect` | `src/engine/state.blood` |
 | `enet_peer_receive` | `peer.c` | `blenet.peer_receive` | `src/engine/state.blood` |
 | `enet_protocol_dispatch_incoming_commands` | `protocol.c` | `blenet.dispatch_incoming_commands` | `src/engine/state.blood` |
+| `enet_peer_send` | `peer.c` | `blenet.peer_send` | `src/engine/send.blood` |
+| `enet_host_broadcast` | `host.c` | `blenet.Engine.broadcast` | `src/engine/send.blood` |
 | `ENetHost` (protocol fields) | `include/enet/enet.h` | `blenet.Engine` | `src/engine/engine.blood` |
 | `packetLoss`, `packetLossVariance`, `packetLossEpoch` | `include/enet/enet.h` | Not ported (non-goal) | |
