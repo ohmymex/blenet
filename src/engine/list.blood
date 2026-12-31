@@ -1,0 +1,60 @@
+namespace blenet
+
+priv const NIL: u32 = 0xFFFFFFFF
+
+@derive(Copy, Eq, Show)
+priv struct Link {
+    prev: u32 = NIL
+    next: u32 = NIL
+}
+
+@derive(Copy, Eq, Show)
+priv struct List {
+    head: u32 = NIL
+    tail: u32 = NIL
+}
+
+/// Port of enet_list_begin (list.h).
+priv fn list_begin(l: List) -> u32 { l.head }
+
+/// Port of enet_list_empty (list.h).
+priv fn list_is_empty(l: List) -> bool { l.head == NIL }
+
+/// Port of enet_list_next (list.h).
+priv fn list_next(links: Vec<Link>, l: List, node: u32) -> u32 {
+    if node == NIL { l.head } else { links[node.to_u64()].next }
+}
+
+/// Port of enet_list_previous (list.h).
+priv fn list_prev(links: Vec<Link>, l: List, node: u32) -> u32 {
+    if node == NIL { l.tail } else { links[node.to_u64()].prev }
+}
+
+// NIL stands for the sentinel. Its next and previous fields live on the list.
+priv fn list_join(mut links: Vec<Link>, mut l: List, left: u32, right: u32) {
+    if left == NIL { l.head = right } else { links[left.to_u64()].next = right }
+    if right == NIL { l.tail = left } else { links[right.to_u64()].prev = left }
+}
+
+/// Port of enet_list_insert (list.c).
+priv fn list_insert_before(mut links: Vec<Link>, mut l: List, position: u32, node: u32) {
+    let prev = list_prev(links, l, position)
+    list_join(mut links, mut l, prev, node)
+    list_join(mut links, mut l, node, position)
+}
+
+/// Port of enet_list_remove (list.c).
+priv fn list_remove(mut links: Vec<Link>, mut l: List, node: u32) {
+    let link = links[node.to_u64()]
+    list_join(mut links, mut l, link.prev, link.next)
+}
+
+/// Port of enet_list_move (list.c).
+priv fn list_move_to_end(mut links: Vec<Link>, mut from: List, first: u32, last: u32, mut to: List) {
+    let before = links[first.to_u64()].prev
+    let after = links[last.to_u64()].next
+    list_join(mut links, mut from, before, after)
+    let tail = to.tail
+    list_join(mut links, mut to, tail, first)
+    list_join(mut links, mut to, last, NIL)
+}

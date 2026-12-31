@@ -1,0 +1,82 @@
+namespace blenet
+
+priv fn fixture_addr(port: u16) -> std.sys.SocketAddr {
+    std.sys.SocketAddr.localhost(port)
+}
+
+priv fn fixture_connect(
+    mut e: Engine, slot: u64, remote: std.sys.SocketAddr, channel_count: u64, connect_id: u32,
+) -> PeerId {
+    e.peers[slot].address = remote
+    e.peers[slot].connect_id = connect_id
+    e.peers[slot].outgoing_peer_id = 0
+    e.peers[slot].incoming_session_id = 0
+    e.peers[slot].outgoing_session_id = 0
+    e.peers[slot].channels = Vec.filled(channel_count, Channel {})
+    change_state(mut e, slot, .Connected)
+    peer_id_of(e, slot)
+}
+
+priv fn fixture_queue_ack(mut e: Engine, slot: u64, channel: u8, seq: u16, sent_time: u16) {
+    let command = blenet.wire.CommandHeader {
+        command: blenet.wire.COMMAND_SEND_RELIABLE,
+        acknowledge: true,
+        unsequenced: false,
+        channel_id: channel,
+        reliable_sequence_number: seq,
+    }
+    e.peers[slot].acknowledgements.push(Acknowledgement { command, sent_time })
+    e.peers[slot].outgoing_data_total = e.peers[slot].outgoing_data_total.wrapping_add(8)
+    e.flush_needed = true
+}
+
+priv fn fixture_hex(s: str) -> Vec<u8> {
+    let .Ok(bytes) = try std.enc.hex_decode_vec(s) else { assert false }
+    bytes
+}
+
+priv struct Decoded {
+    header: blenet.wire.Header
+    checksum: Option<u32>
+    commands: Vec<blenet.wire.Command>
+    payloads: Vec<Vec<u8>>
+}
+
+priv fn fixture_decode(datagram: [u8], has_checksum: bool) -> Decoded {
+    let .Ok(d) = try blenet.wire.read_header(datagram, has_checksum) else { assert false }
+    let body = datagram[d.body_offset..]
+    let cursor = blenet.wire.CommandCursor.new()
+    let commands: Vec<blenet.wire.Command> = []
+    let payloads: Vec<Vec<u8>> = []
+    while cursor.next(body) is .Some(cmd) {
+        let span: Option<blenet.wire.Span> = match cmd.body {
+            .SendReliable { payload } => .Some(payload),
+            .SendUnreliable { payload, .. } => .Some(payload),
+            .SendUnsequenced { payload, .. } => .Some(payload),
+            .SendFragment(f) => .Some(f.payload),
+            .SendUnreliableFragment(f) => .Some(f.payload),
+            _ => .None,
+        }
+        if span is .Some(s) {
+            payloads.push(body[s.offset..s.offset + s.len].to_vec())
+        } else {
+            payloads.push([])
+        }
+        commands.push(cmd)
+    }
+    assert cursor.stop_reason() is .End
+    Decoded { header: d.header, checksum: d.checksum, commands: move commands, payloads: move payloads }
+}
+
+priv fn fixture_datagram(
+    peer_id: u16, session: u8, sent_time: Option<u16>,
+    commands: Vec<blenet.wire.Command>, payloads: Vec<Vec<u8>>,
+) -> Vec<u8> {
+    assert commands.len() == payloads.len()
+    let out = std.bytes.Bytes.new()
+    blenet.wire.write_header(mut out, blenet.wire.Header { peer_id, session, sent_time, compressed: false })
+    for i in 0..commands.len() {
+        assert (try blenet.wire.write_command(mut out, commands[i], payloads[i])).is_ok()
+    }
+    out.into_vec()
+}

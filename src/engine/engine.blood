@@ -1,0 +1,149 @@
+namespace blenet
+
+pub struct Engine {
+    priv config: Config
+    priv tag: u32
+    priv peers: Vec<Peer>
+    priv outgoing: Vec<OutgoingCommand> = []
+    priv outgoing_links: Vec<Link> = []
+    priv outgoing_free: Vec<u32> = []
+    priv incoming: Vec<IncomingCommand> = []
+    priv incoming_links: Vec<Link> = []
+    priv incoming_free: Vec<u32> = []
+    priv packets: Vec<Packet> = []
+    priv packet_free: Vec<u32> = []
+    priv dispatch_queue: List = List {}
+    priv dispatch_links: Vec<Link>
+    priv sent_unreliable_commands: List = List {}
+    priv ready: Vec<Event> = []
+    priv intercepted_count: u64 = 0
+    priv service_time: u32 = 0
+    priv bandwidth_throttle_epoch: u32 = 0
+    priv mtu: u32
+    priv incoming_bandwidth: u32
+    priv outgoing_bandwidth: u32
+    priv recalculate_bandwidth_limits: bool = false
+    priv channel_limit: u64
+    priv duplicate_peers: u64
+    priv maximum_packet_size: u64
+    priv maximum_waiting_data: u64
+    priv connected_peers: u64 = 0
+    priv bandwidth_limited_peers: u64 = 0
+    priv total_queued: u32 = 0
+    priv header_flags: u16 = 0
+    priv command_count: u64 = 0
+    priv buffer_count: u64 = 0
+    priv packet_size: u64 = 0
+    priv total_sent_data: u64 = 0
+    priv total_sent_packets: u64 = 0
+    priv total_received_data: u64 = 0
+    priv total_received_packets: u64 = 0
+    priv queued_bytes: u64 = 0
+    priv dropped_events: u64 = 0
+    priv flush_needed: bool = false
+    priv range_coder: Option<blenet.compress.RangeCoder> = .None
+    priv rx: std.bytes.Bytes
+    priv rx_inflated: std.bytes.Bytes
+    priv tx_body: std.bytes.Bytes
+    priv tx_packed: std.bytes.Bytes
+    priv tx_datagram: std.bytes.Bytes
+    priv batch: Vec<BatchItem>
+}
+
+/// Port of enet_host_create (host.c).
+pub fn Engine.new(config: Config) -> Engine fails { Error } {
+    let max_peers = blenet.wire.MAXIMUM_PEER_ID.to_u64()
+    if config.peer_count == 0 || config.peer_count > max_peers {
+        fail .InvalidConfig { field: "peer_count" }
+    }
+    if config.channel_limit == 0 || config.channel_limit > blenet.wire.MAXIMUM_CHANNEL_COUNT.to_u64() {
+        fail .InvalidConfig { field: "channel_limit" }
+    }
+    if config.mtu < blenet.wire.MINIMUM_MTU || config.mtu > blenet.wire.MAXIMUM_MTU {
+        fail .InvalidConfig { field: "mtu" }
+    }
+    if config.maximum_packet_size == 0 { fail .InvalidConfig { field: "maximum_packet_size" } }
+    if config.maximum_waiting_data == 0 { fail .InvalidConfig { field: "maximum_waiting_data" } }
+    if config.duplicate_peers == 0 || config.duplicate_peers > max_peers {
+        fail .InvalidConfig { field: "duplicate_peers" }
+    }
+    if config.outgoing_quota == 0 { fail .InvalidConfig { field: "outgoing_quota" } }
+    if config.event_quota == 0 { fail .InvalidConfig { field: "event_quota" } }
+
+    let cap = blenet.wire.MAXIMUM_MTU.to_u64()
+    let e = Engine {
+        config: config.clone(),
+        tag: config.instance_tag,
+        peers: Vec.with_capacity<Peer>(config.peer_count),
+        dispatch_links: Vec.filled(config.peer_count, Link {}),
+        channel_limit: config.channel_limit,
+        incoming_bandwidth: config.incoming_bandwidth,
+        outgoing_bandwidth: config.outgoing_bandwidth,
+        mtu: config.mtu,
+        duplicate_peers: config.duplicate_peers,
+        maximum_packet_size: config.maximum_packet_size,
+        maximum_waiting_data: config.maximum_waiting_data,
+        rx: std.bytes.Bytes.with_capacity(cap),
+        rx_inflated: std.bytes.Bytes.with_capacity(cap),
+        tx_body: std.bytes.Bytes.with_capacity(cap),
+        tx_packed: std.bytes.Bytes.with_capacity(cap),
+        tx_datagram: std.bytes.Bytes.with_capacity(cap),
+        batch: Vec.with_capacity<BatchItem>(blenet.wire.MAXIMUM_PACKET_COMMANDS.to_u64()),
+    }
+    if config.compressor is .RangeCoder {
+        e.range_coder = .Some(blenet.compress.RangeCoder.new())
+    }
+    for slot in 0..config.peer_count {
+        e.peers.push(Peer {
+            incoming_peer_id: slot.to_u16(),
+            address: std.sys.SocketAddr.unspecified(0),
+        })
+        peer_reset(mut e, slot)
+    }
+    e
+}
+
+pub fn Engine.peer_info(e: Engine, peer: PeerId) -> PeerInfo fails { Error } {
+    let slot = resolve_peer(e, peer)?
+    PeerInfo {
+        state: e.peers[slot].state,
+        remote: e.peers[slot].address,
+        rtt_ms: e.peers[slot].round_trip_time,
+        rtt_variance_ms: e.peers[slot].round_trip_time_variance,
+        packet_throttle: e.peers[slot].packet_throttle,
+        mtu: e.peers[slot].mtu,
+        channel_count: e.peers[slot].channels.len().to_u8(),
+        incoming_bandwidth: e.peers[slot].incoming_bandwidth,
+        outgoing_bandwidth: e.peers[slot].outgoing_bandwidth,
+    }
+}
+
+pub fn Engine.stats(e: Engine) -> HostStats {
+    HostStats {
+        sent_datagrams: e.total_sent_packets,
+        sent_bytes: e.total_sent_data,
+        received_datagrams: e.total_received_packets,
+        received_bytes: e.total_received_data,
+        connected_peers: e.connected_peers,
+        dropped_events: e.dropped_events,
+    }
+}
+
+/// Port of enet_peer_timeout (peer.c).
+pub fn Engine.set_timeout(mut e: Engine, peer: PeerId, limit: u32, min_ms: u32, max_ms: u32) fails { Error } {
+    let slot = resolve_peer(e, peer)?
+    e.peers[slot].timeout_limit = if limit == 0 { TIMEOUT_LIMIT } else { limit }
+    e.peers[slot].timeout_minimum = if min_ms == 0 { TIMEOUT_MINIMUM } else { min_ms }
+    e.peers[slot].timeout_maximum = if max_ms == 0 { TIMEOUT_MAXIMUM } else { max_ms }
+}
+
+/// Port of enet_peer_ping_interval (peer.c).
+pub fn Engine.set_ping_interval(mut e: Engine, peer: PeerId, ms: u32) fails { Error } {
+    let slot = resolve_peer(e, peer)?
+    e.peers[slot].ping_interval = if ms == 0 { PING_INTERVAL } else { ms }
+}
+
+pub fn Engine.reset_peer(mut e: Engine, peer: PeerId) fails { Error } {
+    let slot = resolve_peer(e, peer)?
+    peer_reset(mut e, slot)
+}

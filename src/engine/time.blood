@@ -1,0 +1,33 @@
+namespace blenet
+
+priv const TIME_OVERFLOW: u32 = 86400000
+
+/// Port of ENET_TIME_LESS (time.h).
+@overflow(wrap)
+priv fn time_less(a: u32, b: u32) -> bool {
+    a - b >= TIME_OVERFLOW
+}
+
+/// Port of ENET_TIME_GREATER (time.h).
+@overflow(wrap)
+priv fn time_greater(a: u32, b: u32) -> bool {
+    b - a >= TIME_OVERFLOW
+}
+
+/// Port of ENET_TIME_LESS_EQUAL (time.h).
+@overflow(wrap)
+priv fn time_less_equal(a: u32, b: u32) -> bool {
+    b - a < TIME_OVERFLOW
+}
+
+/// Port of ENET_TIME_GREATER_EQUAL (time.h).
+@overflow(wrap)
+priv fn time_greater_equal(a: u32, b: u32) -> bool {
+    a - b < TIME_OVERFLOW
+}
+
+/// Port of ENET_TIME_DIFFERENCE (time.h).
+@overflow(wrap)
+priv fn time_difference(a: u32, b: u32) -> u32 {
+    if time_less(a, b) { b - a } else { a - b }
+}

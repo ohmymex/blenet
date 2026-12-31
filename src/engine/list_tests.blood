@@ -1,0 +1,66 @@
+namespace blenet
+
+priv fn list_items(links: Vec<Link>, l: List) -> Vec<u32> {
+    let items: Vec<u32> = []
+    let node = list_begin(l)
+    let prev = NIL
+    while node != NIL {
+        assert items.len() < links.len()
+        assert list_prev(links, l, node) == prev
+        items.push(node)
+        prev = node
+        node = list_next(links, l, node)
+    }
+    assert prev == list_prev(links, l, NIL)
+    assert list_next(links, l, NIL) == l.head
+    items
+}
+
+test "requeue at a fixed position keeps the original order" {
+    // check_timeouts inserts every expired command before the old head of outgoingCommands
+    let links: Vec<Link> = Vec.filled(4, Link {})
+    let sent = List {}
+    let out = List {}
+    list_insert_before(mut links, mut out, NIL, 3)
+    for n in 0..3 { list_insert_before(mut links, mut sent, NIL, n.to_u32()) }
+    let position = list_begin(out)
+    list_remove(mut links, mut sent, 0)
+    list_insert_before(mut links, mut out, position, 0)
+    list_remove(mut links, mut sent, 2)
+    list_insert_before(mut links, mut out, position, 2)
+    assert list_items(links, out) == [0, 2, 3]
+    assert list_items(links, sent) == [1]
+}
+
+test "insert before the head and remove the middle and both ends" {
+    let links = Vec.filled(3, Link {})
+    let l = List {}
+    assert list_is_empty(l)
+    list_insert_before(mut links, mut l, NIL, 1)
+    list_insert_before(mut links, mut l, NIL, 2)
+    list_insert_before(mut links, mut l, 1, 0)
+    assert list_items(links, l) == [0, 1, 2]
+    list_remove(mut links, mut l, 1)
+    assert list_items(links, l) == [0, 2]
+    list_remove(mut links, mut l, 2)
+    list_remove(mut links, mut l, 0)
+    assert list_is_empty(l)
+    assert l.tail == NIL
+}
+
+test "move an inclusive range to another list without reordering nodes" {
+    let links = Vec.filled(5, Link {})
+    let src = List {}
+    let dst = List {}
+    for i in 0u32..4 { list_insert_before(mut links, mut src, NIL, i) }
+    list_insert_before(mut links, mut dst, NIL, 4)
+    list_move_to_end(mut links, mut src, 1, 2, mut dst)
+    assert list_items(links, src) == [0, 3]
+    assert list_items(links, dst) == [4, 1, 2]
+    list_move_to_end(mut links, mut src, 0, 3, mut dst)
+    assert src == List {}
+    assert list_items(links, dst) == [4, 1, 2, 0, 3]
+    list_move_to_end(mut links, mut dst, 4, 4, mut src)
+    assert list_items(links, src) == [4]
+    assert list_items(links, dst) == [1, 2, 0, 3]
+}

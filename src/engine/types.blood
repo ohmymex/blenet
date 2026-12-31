@@ -1,0 +1,151 @@
+namespace blenet
+
+@derive(Copy)
+pub enum Checksum {
+    Off
+    Crc32
+    Custom(fn([u8]) -> u32)
+}
+
+@derive(Copy)
+pub enum Compressor {
+    Off
+    RangeCoder
+    Custom {
+        compress: fn([u8], u64, mut std.bytes.Bytes) -> u64,
+        decompress: fn([u8], u64, mut std.bytes.Bytes) -> u64,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Verdict { Pass, Rewritten, Drop, Emit }
+
+pub struct Config {
+    pub peer_count: u64
+    pub channel_limit: u64 = 255
+    pub incoming_bandwidth: u32 = 0
+    pub outgoing_bandwidth: u32 = 0
+    pub mtu: u32 = 1392
+    pub maximum_packet_size: u64 = 33554432
+    pub maximum_waiting_data: u64 = 33554432
+    pub duplicate_peers: u64 = 4095
+    pub checksum: Checksum = .Off
+    pub compressor: Compressor = .Off
+    pub intercept: Option<fn(std.sys.SocketAddr, mut std.bytes.Bytes) -> Verdict> = .None
+    pub outgoing_quota: u64 = 33554432
+    pub event_quota: u64 = 4096
+    /// Choose a distinct tag per engine to detect peer IDs from another host.
+    pub instance_tag: u32 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub enum Delivery {
+    Reliable
+    Unreliable { unreliable_fragments: bool }
+    Unsequenced { unreliable_fragments: bool }
+}
+
+@derive(Copy, Eq, Show)
+pub enum DisconnectReason { Remote, Local, Timeout }
+
+/// Port of ENetPeerState (enet.h).
+@derive(Copy, Eq, Ord, Show)
+pub enum PeerState {
+    Disconnected
+    Connecting
+    AcknowledgingConnect
+    ConnectionPending
+    ConnectionSucceeded
+    Connected
+    DisconnectLater
+    Disconnecting
+    AcknowledgingDisconnect
+    Zombie
+}
+
+@derive(Copy, Eq, Show)
+pub struct PeerId {
+    priv host: u32
+    priv slot: u16
+    priv generation: u32
+}
+
+/// A slot can be reused after disconnection. Keep the full ID to identify a connection.
+pub fn PeerId.index(id: PeerId) -> u16 { id.slot }
+
+pub enum Event {
+    Connected { peer: PeerId, remote: std.sys.SocketAddr, data: u32 }
+    Received { peer: PeerId, channel: u8, bytes: Vec<u8>, delivery: Delivery }
+    Disconnected { peer: PeerId, remote: std.sys.SocketAddr, data: u32, reason: DisconnectReason }
+    Intercepted { remote: std.sys.SocketAddr, bytes: Vec<u8> }
+}
+
+@derive(Copy, Eq, Show)
+pub struct PeerInfo {
+    pub state: PeerState
+    pub remote: std.sys.SocketAddr
+    pub rtt_ms: u32
+    pub rtt_variance_ms: u32
+    pub packet_throttle: u32
+    pub mtu: u32
+    pub channel_count: u8
+    pub incoming_bandwidth: u32
+    pub outgoing_bandwidth: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct HostStats {
+    pub sent_datagrams: u64
+    pub sent_bytes: u64
+    pub received_datagrams: u64
+    pub received_bytes: u64
+    pub connected_peers: u64
+    pub dropped_events: u64
+}
+
+@derive(Eq, Show)
+pub enum Error {
+    InvalidConfig { field: str }
+    WrongHost
+    StalePeer
+    NotConnected
+    InvalidChannel
+    PacketTooLarge
+    NoFreePeer
+    QueueFull
+}
+
+@derive(Copy)
+priv struct TxEntry {
+    remote: std.sys.SocketAddr
+    start: u64
+    end: u64
+}
+
+pub struct TxQueue {
+    priv entries: Vec<TxEntry>
+    priv bytes: std.bytes.Bytes
+}
+
+pub fn TxQueue.new() -> TxQueue {
+    TxQueue { entries: [], bytes: std.bytes.Bytes.new() }
+}
+
+pub fn TxQueue.len(q: TxQueue) -> u64 { q.entries.len() }
+
+pub fn TxQueue.remote(q: TxQueue, i: u64) -> std.sys.SocketAddr { q.entries[i].remote }
+
+pub fn TxQueue.datagram(q: TxQueue, i: u64) -> [u8] {
+    q.bytes.view_range(q.entries[i].start, q.entries[i].end)
+}
+
+pub fn TxQueue.clear(mut q: TxQueue) {
+    q.entries.clear()
+    q.bytes.clear()
+}
+
+priv fn tx_push(mut q: TxQueue, remote: std.sys.SocketAddr, datagram: [u8]) {
+    let start = q.bytes.len()
+    q.bytes.push_bytes(datagram)
+    q.entries.push(TxEntry { remote, start, end: q.bytes.len() })
+}
