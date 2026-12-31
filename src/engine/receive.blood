@@ -1,0 +1,240 @@
+namespace blenet
+
+priv const RELIABLE_WINDOWS: u16 = 16
+priv const RELIABLE_WINDOW_SIZE: u16 = 0x1000
+priv const FREE_RELIABLE_WINDOWS: u16 = 8
+
+@derive(Copy, Eq, Show)
+priv enum Handled { Continue, Stop }
+
+priv fn is_broadcast_ip(ip: std.sys.IpAddr) -> bool {
+    ip == std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0xFFFFFFFF), 0).ip()
+}
+
+/// Port of enet_peer_queue_acknowledgement (peer.c).
+@overflow(wrap)
+priv fn queue_acknowledgement(
+    mut e: Engine,
+    slot: u64,
+    header: blenet.wire.CommandHeader,
+    sent_time: u16,
+) -> bool {
+    let ch = header.channel_id.to_u64()
+    if ch < e.peers[slot].channels.len() {
+        let current_seq = e.peers[slot].channels[ch].incoming_reliable_sequence_number
+        let reliable_window = header.reliable_sequence_number / RELIABLE_WINDOW_SIZE
+        let current_window = current_seq / RELIABLE_WINDOW_SIZE
+        if header.reliable_sequence_number < current_seq {
+            reliable_window += RELIABLE_WINDOWS
+        }
+        if reliable_window >= current_window + FREE_RELIABLE_WINDOWS - 1 &&
+           reliable_window <= current_window + FREE_RELIABLE_WINDOWS {
+            return false
+        }
+    }
+
+    let ack_size = blenet.wire.command_size(blenet.wire.COMMAND_ACKNOWLEDGE).to_u32()
+    e.peers[slot].outgoing_data_total += ack_size
+    e.peers[slot].acknowledgements.push(Acknowledgement { command: header, sent_time })
+    true
+}
+
+/// Port of enet_protocol_handle_ping (protocol.c).
+priv fn handle_ping(mut e: Engine, slot: u64, _command: blenet.wire.Command) -> Handled {
+    let state = e.peers[slot].state
+    if state != .Connected && state != .DisconnectLater { return .Stop }
+    .Continue
+}
+
+priv fn compute_checksum(checksum: Checksum, data: [u8]) -> u32 {
+    match checksum {
+        .Off => 0,
+        .Crc32 => blenet.crc32(data),
+        .Custom(f) => f(data),
+    }
+}
+
+priv fn decompress_body(mut e: Engine, src: [u8], limit: u64, mut out: std.bytes.Bytes) -> u64 {
+    match e.config.compressor {
+        .Off => 0,
+        .RangeCoder => {
+            let rc_opt = std.mem.replace(mut e.range_coder, .None)
+            let n: u64 = 0
+            if rc_opt is .Some(rc) {
+                let r = try rc.decompress(src, limit, mut out)
+                if r is .Ok(v) { n = v }
+                e.range_coder = .Some(move rc)
+            }
+            n
+        },
+        .Custom { decompress, .. } => decompress(src, limit, mut out),
+    }
+}
+
+@overflow(wrap)
+priv fn process_incoming_body(
+    mut e: Engine,
+    remote: std.sys.SocketAddr,
+    mut buf: std.bytes.Bytes,
+    total_len: u64,
+    decoded: blenet.wire.DecodedHeader,
+    peer_slot: Option<u64>,
+    immediate: bool,
+) {
+    let header_size = decoded.body_offset
+    if !(e.config.checksum is .Off) {
+        let .Some(desired) = decoded.checksum else { return }
+        let seed: u32 = if peer_slot is .Some(slot) { e.peers[slot].connect_id } else { 0 }
+        // Upstream hashes the seed as raw host-order bytes in the checksum slot.
+        buf.put_u32_le(header_size - 4, seed)
+        if compute_checksum(e.config.checksum, buf.view_range(0, total_len)) != desired {
+            return
+        }
+    }
+
+    let slot_opt = peer_slot
+    if slot_opt is .Some(slot) {
+        e.peers[slot].address = remote
+        e.peers[slot].incoming_data_total += total_len.to_u32()
+        e.flush_needed = true
+    }
+
+    let body = buf.view_range(header_size, total_len)
+    let cursor = blenet.wire.CommandCursor.new()
+    while cursor.next(body) is .Some(cmd) {
+        if slot_opt.is_none() && cmd.header.command != blenet.wire.COMMAND_CONNECT { break }
+
+        let handled = match cmd.body {
+            .Connect(_) => {
+                if slot_opt.is_some() { break }
+                match handle_connect(mut e, remote, cmd) {
+                    .Some(slot) => {
+                        slot_opt = .Some(slot)
+                        e.flush_needed = true
+                        Handled.Continue
+                    },
+                    .None => Handled.Stop,
+                }
+            },
+            .VerifyConnect(_) => {
+                let .Some(slot) = slot_opt else { break }
+                handle_verify_connect(mut e, slot, immediate, cmd)
+            },
+            .Ping => {
+                let .Some(slot) = slot_opt else { break }
+                handle_ping(mut e, slot, cmd)
+            },
+            _ => Handled.Stop,
+        }
+        if handled is .Stop { break }
+
+        if slot_opt is .Some(slot) && cmd.header.acknowledge {
+            let .Some(sent_time) = decoded.header.sent_time else { break }
+            match e.peers[slot].state {
+                .Disconnecting | .AcknowledgingConnect | .Disconnected | .Zombie => {},
+                .AcknowledgingDisconnect => {
+                    if cmd.header.command == blenet.wire.COMMAND_DISCONNECT {
+                        let _ = queue_acknowledgement(mut e, slot, cmd.header, sent_time)
+                    }
+                },
+                _ => {
+                    let _ = queue_acknowledgement(mut e, slot, cmd.header, sent_time)
+                },
+            }
+        }
+    }
+}
+
+priv fn handle_incoming_buf(
+    mut e: Engine,
+    remote: std.sys.SocketAddr,
+    mut buf: std.bytes.Bytes,
+    immediate: bool,
+) {
+    let max_mtu = blenet.wire.MAXIMUM_MTU.to_u64()
+    if buf.len() > max_mtu { return }
+
+    let has_checksum = !(e.config.checksum is .Off)
+    let .Ok(decoded) = try blenet.wire.read_header(buf.view_of(), has_checksum) else { return }
+
+    let peer_slot: Option<u64> = if decoded.header.peer_id == blenet.wire.MAXIMUM_PEER_ID {
+        .None
+    } else if decoded.header.peer_id.to_u64() >= e.peers.len() {
+        return
+    } else {
+        let slot = decoded.header.peer_id.to_u64()
+        let p = e.peers[slot]
+        let addr_mismatch = (remote.ip() != p.address.ip() || remote.port() != p.address.port()) &&
+            !is_broadcast_ip(p.address.ip())
+        let session_mismatch = p.outgoing_peer_id < blenet.wire.MAXIMUM_PEER_ID &&
+            decoded.header.session != p.incoming_session_id
+        if p.state == .Disconnected || p.state == .Zombie || addr_mismatch || session_mismatch {
+            return
+        }
+        .Some(slot)
+    }
+
+    if decoded.header.compressed {
+        if e.config.compressor is .Off { return }
+        let header_size = decoded.body_offset
+        let limit = max_mtu - header_size
+        let inflated = std.mem.replace(mut e.rx_inflated, std.bytes.Bytes.new())
+        inflated.clear()
+        inflated.push_bytes(buf.view_range(0, header_size))
+        let orig = decompress_body(mut e, buf.view_range(header_size, buf.len()), limit, mut inflated)
+        if orig > 0 && orig <= limit && inflated.len() >= header_size + orig {
+            process_incoming_body(mut e, remote, mut inflated, header_size + orig, decoded, peer_slot, immediate)
+        }
+        e.rx_inflated = move inflated
+        return
+    }
+
+    let total_len = buf.len()
+    process_incoming_body(mut e, remote, mut buf, total_len, decoded, peer_slot, immediate)
+}
+
+/// Port of enet_protocol_handle_incoming_commands (protocol.c).
+priv fn handle_incoming_commands(
+    mut e: Engine,
+    remote: std.sys.SocketAddr,
+    datagram: [u8],
+    immediate: bool,
+) {
+    if datagram.len() > blenet.wire.MAXIMUM_MTU.to_u64() { return }
+    let rx = std.mem.replace(mut e.rx, std.bytes.Bytes.new())
+    rx.clear()
+    rx.push_bytes(datagram)
+    handle_incoming_buf(mut e, remote, mut rx, immediate)
+    e.rx = move rx
+}
+
+/// Port of the intercept and dispatch path in enet_protocol_receive_incoming_commands (protocol.c).
+@overflow(wrap)
+pub fn Engine.receive(mut e: Engine, now_ms: u32, remote: std.sys.SocketAddr, datagram: [u8]) {
+    e.service_time = now_ms
+    e.total_received_data += datagram.len()
+    e.total_received_packets += 1
+    // Upstream socket receive discards datagrams larger than MAXIMUM_MTU via MSG_TRUNC.
+    if datagram.len() > blenet.wire.MAXIMUM_MTU.to_u64() { return }
+
+    let rx = std.mem.replace(mut e.rx, std.bytes.Bytes.new())
+    rx.clear()
+    rx.push_bytes(datagram)
+
+    let drop = false
+    if e.config.intercept is .Some(hook) {
+        match hook(remote, mut rx) {
+            .Drop => drop = true,
+            .Emit => {
+                push_ready_event(mut e, .Intercepted { remote, bytes: rx.view_of().to_vec() })
+                drop = true
+            },
+            .Pass | .Rewritten => {},
+        }
+    }
+
+    if !drop && rx.len() <= blenet.wire.MAXIMUM_MTU.to_u64() {
+        handle_incoming_buf(mut e, remote, mut rx, true)
+    }
+    e.rx = move rx
+}
