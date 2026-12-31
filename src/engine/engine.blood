@@ -128,6 +128,7 @@ pub fn Engine.stats(e: Engine) -> HostStats {
         received_bytes: e.total_received_data,
         connected_peers: e.connected_peers,
         dropped_events: e.dropped_events,
+        send_failures: 0,
     }
 }
 

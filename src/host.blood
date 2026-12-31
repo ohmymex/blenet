@@ -13,6 +13,8 @@ pub struct Host {
     priv service_time: u32
     priv sent_datagrams: u64
     priv sent_bytes: u64
+    priv send_failures: u64
+    priv last_send_error: Option<std.sys.IoError>
 }
 
 /// Port of enet_host_create (host.c): socket setup, poller and random seed.
@@ -61,6 +63,8 @@ pub fn Host.open(bind: std.sys.SocketAddr, config: Config) -> Host
         service_time: 0,
         sent_datagrams: 0,
         sent_bytes: 0,
+        send_failures: 0,
+        last_send_error: .None,
     }
 }
 
@@ -136,5 +140,10 @@ pub fn Host.stats(h: Host) -> HostStats {
         received_bytes: st.received_bytes,
         connected_peers: st.connected_peers,
         dropped_events: st.dropped_events,
+        send_failures: h.send_failures,
     }
+}
+
+pub fn Host.last_send_error(h: Host) -> Option<std.sys.IoError> {
+    h.last_send_error.clone()
 }

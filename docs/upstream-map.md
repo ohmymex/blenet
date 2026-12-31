@@ -98,5 +98,16 @@ blenet follows `lsalzman/enet` commit `5aa1b68` (2026-12-21, version 1.3.18 plus
 | `enet_protocol_handle_bandwidth_limit` | `protocol.c` | `blenet.handle_bandwidth_limit` | `src/engine/bandwidth.blood` |
 | `enet_protocol_handle_throttle_configure` | `protocol.c` | `blenet.handle_throttle_configure` | `src/engine/bandwidth.blood` |
 | `enet_host_service` (send phase) | `protocol.c` | `blenet.Engine.tick` | `src/engine/tick.blood` |
+| `enet_host_service` | `protocol.c` | `blenet.Host.service` | `src/host_loop.blood` |
+| `enet_host_check_events` | `protocol.c` | `blenet.Host.check_events` | `src/host.blood` |
+| `enet_host_flush` (socket send) | `protocol.c` | `blenet.Host.flush` | `src/host_loop.blood` |
+| `enet_host_create` (socket, poller, seed) | `host.c` | `blenet.Host.open` | `src/host.blood` |
+| `enet_host_destroy` | `host.c` | `blenet.Host.close` | `src/host.blood` |
+| `enet_host_random` | `host.c` | `blenet.host_random` | `src/host_loop.blood` |
+| `enet_protocol_receive_incoming_commands` (receive loop) | `protocol.c` | `blenet.drain_rx` | `src/host_loop.blood` |
+| `enet_time_get` | `unix.c`, `win32.c` | `blenet.now_ms_from_ns`, `blenet.host_now_ms` | `src/host_loop.blood` |
+| `enet_socket_send` | `unix.c`, `win32.c` | `std.sys.Net.send_to` via `blenet.send_tx` | `src/host_loop.blood` |
+| `enet_socket_receive` | `unix.c`, `win32.c` | `std.sys.Net.recv_from` via `blenet.drain_rx` | `src/host_loop.blood` |
+| `enet_socket_wait` | `unix.c`, `win32.c` | `std.sys.Poll.wait` via `blenet.Host.service` | `src/host_loop.blood` |
 | `ENetHost` (protocol fields) | `include/enet/enet.h` | `blenet.Engine` | `src/engine/engine.blood` |
 | `packetLoss`, `packetLossVariance`, `packetLossEpoch` | `include/enet/enet.h` | Not ported (non-goal) | |

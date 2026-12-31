@@ -190,12 +190,14 @@ test "disconnect_now reaches the peer before close" {
         let server = Host.open(sim_addr(40001), Config { peer_count: 4 })?
         defer { let _ = try server.close() }
         let client = Host.open(sim_addr(40002), Config { peer_count: 1 })?
+        let io_failed = false
         let r: Result<(), Error> = try {
             let id = client.connect(sim_addr(40001), 2, 0)?
-            let _ = try { let _ = pump(mut client, mut server, 1100)? } catch { std.sys.IoError { .. } => {} }
+            try { let _ = pump(mut client, mut server, 1100)? } catch { std.sys.IoError { .. } => io_failed = true }
             client.disconnect_now(id, 3)?
         }
         client.close()?
+        assert !io_failed
         assert r.is_ok()
         assert server.service(0)? is .Some(.Disconnected { data: 3, reason: .Remote, .. })
     }
@@ -306,7 +308,9 @@ test "an invalid config leaves no socket behind" {
             let _ = try bad.close()
         } catch {
             Error.InvalidConfig { field } => bad_field = field,
-            _ => bad_field = "other",
+            Error.WrongHost | Error.StalePeer | Error.NotConnected | Error.InvalidChannel |
+            Error.PacketTooLarge | Error.NoFreePeer | Error.QueueFull => bad_field = "error",
+            std.sys.IoError { .. } => bad_field = "io_error",
         }
         assert bad_field == "peer_count"
         assert std.sim.NetCtrl.open_socket_count() == 0
@@ -322,20 +326,81 @@ test "a failed open or a close leaves no socket behind" {
         sim_start()
         let h1 = Host.open(sim_addr(40001), Config { peer_count: 1 })?
         let failed = false
+        let wrong_err = false
         try {
             let dup = Host.open(sim_addr(40001), Config { peer_count: 1 })?
             let _ = try dup.close()
         } catch {
             std.sys.IoError { .. } => failed = true,
-            _ => {},
+            Error.InvalidConfig { .. } | Error.WrongHost | Error.StalePeer | Error.NotConnected |
+            Error.InvalidChannel | Error.PacketTooLarge | Error.NoFreePeer | Error.QueueFull => wrong_err = true,
         }
         let open_count = std.sim.NetCtrl.open_socket_count()
         h1.close()?
-        assert failed
+        assert failed && !wrong_err
         assert open_count == 1
         assert std.sim.NetCtrl.open_socket_count() == 0
         let h2 = Host.open(sim_addr(40001), Config { peer_count: 1 })?
         h2.close()?
         assert std.sim.NetCtrl.open_socket_count() == 0
+    }
+}
+
+@tag("sim")
+test "tokio-enet 0.3.0: a failed send counts as packet loss" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, FailSentTime5000 } {
+        sim_start()
+        let server = Host.open(sim_addr(40001), Config { peer_count: 4 })?
+        defer { let _ = try server.close() }
+        let client = Host.open(sim_addr(40002), Config { peer_count: 1 })?
+        defer { let _ = try client.close() }
+        let id = client.connect(sim_addr(40001), 1, 0)?
+        let _ = pump(mut client, mut server, 5000)?
+        let payload: Vec<u8> = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]
+        client.send(id, 0, payload, .Reliable)?
+        let got = pump(mut client, mut server, 6000)?
+        assert received_payloads(got.b, 0) == [payload]
+        assert client.stats().send_failures == 1
+        assert client.last_send_error() is .Some(err) && err.kind == .Other { code: std.os.EHOSTUNREACH }
+    }
+}
+
+@tag("sim")
+test "an unreachable peer does not stop service for others" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, RefusePort40999 } {
+        sim_start()
+        let server = Host.open(sim_addr(40001), Config { peer_count: 4 })?
+        defer { let _ = try server.close() }
+        let client = Host.open(sim_addr(40002), Config { peer_count: 2 })?
+        defer { let _ = try client.close() }
+        let good = client.connect(sim_addr(40001), 1, 0)?
+        let bad = client.connect(sim_addr(40999), 1, 0)?
+        let t0 = host_now_ms()
+        let _ = pump(mut client, mut server, t0 + 100)?
+        assert client.peer_info(good)?.state == .Connected
+
+        let sent: Vec<u8> = []
+        let recv_srv: Vec<u8> = []
+        for i in 0..20 {
+            client.send(good, 0, [i.to_u8()], .Reliable)?
+            sent.push(i.to_u8())
+            let got = pump(mut client, mut server, host_now_ms() + 10)?
+            for p in received_payloads(got.b, 0) {
+                recv_srv.push(p[0])
+            }
+        }
+        let rest = pump(mut client, mut server, t0 + 32000)?
+        for p in received_payloads(rest.b, 0) {
+            recv_srv.push(p[0])
+        }
+        assert recv_srv == sent
+        let saw_timeout = false
+        for i in 0..rest.a.len() {
+            if rest.a[i] is .Disconnected { peer, data: 0, reason: .Timeout, .. } && peer == bad {
+                saw_timeout = true
+            }
+        }
+        assert saw_timeout
+        assert client.stats().send_failures == 6
     }
 }

@@ -81,7 +81,11 @@ priv fn send_tx(mut h: Host) -> bool needs { std.sys.Net } {
                 match send_action(err) {
                     .Keep => return false,
                     .Retry => continue,
-                    .Drop => h.tx_sent += 1,
+                    .Drop => {
+                        h.send_failures += 1
+                        h.last_send_error = .Some(err)
+                        h.tx_sent += 1
+                    },
                 }
             },
         }

@@ -101,6 +101,7 @@ pub struct HostStats {
     pub received_bytes: u64
     pub connected_peers: u64
     pub dropped_events: u64
+    pub send_failures: u64
 }
 
 @derive(Eq, Show)
