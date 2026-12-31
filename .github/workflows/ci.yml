@@ -34,6 +34,8 @@ jobs:
           blood build examples.echo_client.main -o "$RUNNER_TEMP/examples/echo_client"
       - name: Run the echo examples over loopback
         run: sh examples/smoke.sh "$RUNNER_TEMP/examples"
+      - name: Check README examples against examples/
+        run: sh tools/ci/readme-snippets.sh
 
   # macOS and Windows runners cost more Actions minutes on a private repository,
   # so they run on main only.
@@ -74,6 +76,8 @@ jobs:
         run: blood pkg fetch
       - name: Build upstream ENet and the reference peer
         run: sh tools/interop/build.sh "$RUNNER_TEMP/enet"
+      - name: Check the upstream map against ENet
+        run: sh tools/interop/upstream-map-check.sh "$RUNNER_TEMP/enet/enet"
       - name: Build blenet_peer
         run: blood build blenet_peer.main -o "$RUNNER_TEMP/enet/bin/blenet_peer"
       - name: Loopback smoke test against upstream ENet

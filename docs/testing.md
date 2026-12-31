@@ -44,7 +44,21 @@ blood test src/host_live_tests.blood
 blood test --engine vm --skip-tag fs,native,sim,live
 ```
 
-Host SimNet tests are tagged `sim, native` and real-socket tests are tagged `live, native`. On 2026-12-31 on macOS arm64 with Blood 0.0.28, all three live loopback tests passed without changing `send_action` or `recv_action`: a 5000-byte reliable exchange and disconnect completed over `127.0.0.1`, connecting to a closed port kept the active peer connected, and a 5000-byte datagram sent to a real UDP socket was discarded while the following 4-byte datagram arrived intact.
+Host SimNet tests are tagged `sim, native` and real-socket tests are tagged `live, native`. The untagged tests in `src/host_tests.blood` cover the pure helpers (`now_ms_from_ns`, `host_random`, `wait_ms`, `send_action`, `recv_action`) and also run in the VM command above.
+
+Each SimNet test provides `std.sim.SimTapeStore`, `std.sim.SimClockStore`, `std.sim.SimNetStore`, `std.sim.NetEnv` and `std.sim.SimRandom`, then calls `sim_start`, which moves the virtual clock to 1000 ms because ENet treats time 0 as unset. The helpers are in [host_fixtures_tests.blood](../src/host_fixtures_tests.blood):
+
+| Helper | Use |
+|---|---|
+| `pump(mut a, mut b, until_ms)` | Calls `service(0)` on both hosts until each returns `.None`, advances the virtual clock 1 ms, and repeats until `until_ms`. Returns the events of each host. |
+| `advance_ms(ms)` | Advances the virtual clock. |
+| `sim_addr(port)` | `127.0.0.1:port` on SimNet. |
+| `sink_open(port)`, `sink_read(fd)` | A raw socket that only the test reads, standing in for a peer that never answers. |
+| `emit_all` | An intercept hook that returns `.Emit` for every datagram. |
+| `received_payloads(events, channel)` | The payloads of the `Received` events on one channel. |
+| `connect_id_of(datagram)` | The connect ID in a CONNECT datagram. |
+
+On 2026-12-31 on macOS arm64 with Blood 0.0.28, all three live loopback tests passed without changing `send_action` or `recv_action`: a 5000-byte reliable exchange and disconnect completed over `127.0.0.1`, connecting to a closed port kept the active peer connected, and a 5000-byte datagram sent to a real UDP socket was discarded while the following 4-byte datagram arrived intact.
 
 [TestNet](../src/engine/net_tests.blood) runs engines on a virtual clock. It advances to the next packet arrival or engine deadline. Its wire log records the time, direction and bytes of each send before the link applies loss, duplication and jitter.
 
@@ -138,6 +152,45 @@ Save the failing bytes or fields in a regression test before changing the genera
 sh tools/ci/fetch-check.sh "file://$PWD" --rev "$(git rev-parse HEAD)"
 ```
 
-The script writes a consumer package to a temporary directory and runs `blood pkg lock` and `blood check` there. The consumer depends on `Dep { name: "blenet", source: .Git { url: URL, rev: SHA }, caps: [.Net, .Clock, .Random] }` and reads `blenet.UPSTREAM_COMMIT`. Use `--tag TAG` instead of `--rev SHA` for a release tag. Run it after changing `workspace.blood` or `package.blood`: a consumer reads the root `package.blood` as the library, and only a fetch from outside the workspace shows that it still loads. On 2026-12-31 it passed against a `file://` URL at commit `5cd7694`, the first workspace commit.
+The script writes a consumer package to a temporary directory and runs `blood pkg lock` and `blood check` there. The consumer depends on `Dep { name: "blenet", source: .Git { url: URL, rev: SHA }, caps: [.Net, .Clock, .Random] }`, reads `blenet.UPSTREAM_COMMIT`, and has a function that calls `Host.open` and `service`. Nothing runs that function, but `blood check` type-checks it, which shows that the fetched Host API resolves and that the consumer's caps cover `std.sys.Poll`. Use `--tag TAG` instead of `--rev SHA` for a release tag. Run it after changing `workspace.blood` or `package.blood`: a consumer reads the root `package.blood` as the library, and only a fetch from outside the workspace shows that it still loads. On 2026-12-31 it passed against a `file://` URL at commit `5cd7694`, the first workspace commit, and again at `b37303e` with the Host function.
 
 On 2026-12-31, `sh tools/ci/fetch-check.sh https://github.com/ohmymex/blenet --rev b798531557625604535699fcdcf055637be79fac` passed on macOS arm64 with Blood 0.0.28 (the repository was private, so `gh auth setup-git` supplied the credentials): the consumer locked one dependency and `blood check` passed.
+
+`blood pkg add` needs the caps on the command line. Without `--caps`, it stops with "authority approval required" and prints the flag to add. On 2026-12-31, run from a consumer package with `BLENET` set to a blenet checkout, this dry run printed the `Dep` entry above with `caps: [.Clock, .Net, .Random]`:
+
+```sh
+blood pkg add "file://$BLENET" --name blenet --rev "$(git -C "$BLENET" rev-parse HEAD)" --caps Net,Clock,Random --dry-run
+```
+
+`--name blenet` is needed when the checkout directory has another name, and `--rev` needs the full 40-character SHA. The `github:ohmymex/blenet@v0.1.0` form in the README is untested until the tag exists.
+
+## Interop matrix
+
+```sh
+OUT="$(mktemp -d)"
+sh tools/interop/build.sh "$OUT"
+blood build blenet_peer.main -o "$OUT/bin/blenet_peer"
+sh tools/interop/matrix.sh "$OUT/bin" --require-blenet
+sh tools/interop/matrix.sh "$OUT/bin" --require-blenet --faults
+```
+
+`build.sh` checks out C ENet `5aa1b68` in `$OUT/enet` and builds the reference peer `enet_peer` and the fault relay. The matrix runs every client and server pairing of `enet_peer` and `blenet_peer` in the plain, crc, rc and crc-rc modes, plus `later` and `now` disconnect rows in plain mode for each pairing with the C peer: 22 rows. `--faults` sends the same pairings through the relay with 5% drops, 5% duplicates and 5 to 25 ms of delay: 16 rows. [tools/interop/README.md](../tools/interop/README.md) describes what each row checks. The `interop-harness`, `interop-harness-macos` and `interop-harness-windows` CI jobs run these commands; [platforms.md](platforms.md) records the results.
+
+## Documentation checks
+
+```sh
+sh tools/ci/readme-snippets.sh
+sh tools/interop/upstream-map-check.sh "$OUT/enet"
+```
+
+`readme-snippets.sh` compares each `blood` code block in `README.md` whose first line is `// examples/<file>.blood` with that file, byte for byte after removing the marker line. It fails on a difference, a missing file or a README without any marked block. The `blood-linux` CI job runs it.
+
+`upstream-map-check.sh` takes the ENet checkout that `build.sh` creates and refuses one at any commit other than `blenet.UPSTREAM_COMMIT`. It fails when an `ENET_API` function in `include/enet/enet.h` has no row in [upstream-map.md](upstream-map.md), when a `/// Port of` comment in `src/` has no row naming its C identifier, the item below it and its file, or when a row names a Blood file that does not exist. The `interop-harness` CI job runs it.
+
+## Platform check
+
+```sh
+sh tools/platform/check.sh LABEL
+```
+
+The script runs the Blood gates, `build.sh` and both matrices on a machine that CI does not cover, such as a Linux VPS or WSL, and writes a report file. [platforms.md](platforms.md) has the prerequisites, the optional two-machine test and the results.

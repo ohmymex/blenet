@@ -42,11 +42,23 @@ Package {
 }
 EOF
 
+# open_and_service is never run: `blood check` type-checks it, which shows that
+# the fetched Host API resolves and that the consumer's caps cover its needs
+# (std.sys.Poll comes with .Net).
 cat > "$dir/main.blood" <<'EOF'
 namespace consumer
 
 pub fn main() -> u8 {
     if blenet.UPSTREAM_COMMIT == "5aa1b68" { 0 } else { 1 }
+}
+
+pub fn open_and_service() -> Option<blenet.Event>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { blenet.Error, std.sys.IoError }
+{
+    let host = blenet.Host.open(std.sys.SocketAddr.localhost(0), blenet.Config { peer_count: 1 })?
+    defer { let _ = try host.close() }
+    host.service(0)?
 }
 EOF
 
