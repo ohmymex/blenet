@@ -115,25 +115,6 @@ priv fn collect_tx(mut out: Vec<Recorded>, from_client: bool, mut tx: TxQueue) {
     tx.clear()
 }
 
-priv fn service_step(
-    mut engine: Engine,
-    now_ms: u32,
-    remote: std.sys.SocketAddr,
-    incoming: [u8],
-    from_client: bool,
-    mut tx: TxQueue,
-    mut out: Vec<Recorded>,
-) -> Option<Event> {
-    if engine.poll_event() is .Some(ev) { return .Some(move ev) }
-    engine.tick(now_ms, mut tx)
-    collect_tx(mut out, from_client, mut tx)
-    engine.receive(now_ms, remote, incoming)
-    if engine.event_ready() { return engine.poll_event() }
-    engine.tick(now_ms, mut tx)
-    collect_tx(mut out, from_client, mut tx)
-    engine.poll_event()
-}
-
 priv fn echo_server_events(
     mut server: Engine,
     move first: Option<Event>,
@@ -188,25 +169,50 @@ priv fn replay(mode: str, name: str, recorded: Vec<Recorded>) -> Vec<Recorded> f
         guard += 1
         assert guard <= 256
         let from_client = out[delivered].from_client
-        let pkt = out[delivered].bytes.clone()
-        delivered += 1
-
+        let batch_end = delivered
+        while batch_end < out.len() && out[batch_end].from_client == from_client {
+            batch_end += 1
+        }
         let next_idx = out.len()
         if from_client {
             clocks.server_ms = next_sent_time(recorded, next_idx, false, has_crc, clocks.server_ms)?
-            let ev = service_step(mut server, clocks.server_ms, cli_addr, pkt, false, mut tx, mut out)
-            echo_server_events(mut server, move ev, clocks.server_ms, mut tx, mut out)?
-            // Flush any ACK queued when an immediate Connected event cut service_step short.
+            server.tick(clocks.server_ms, mut tx)
+            collect_tx(mut out, false, mut tx)
+            let immediate: Option<Event> = .None
+            while delivered < batch_end {
+                let pkt = out[delivered].bytes.clone()
+                delivered += 1
+                server.receive(clocks.server_ms, cli_addr, pkt)
+                if server.event_ready() {
+                    immediate = server.poll_event()
+                    break
+                }
+            }
+            if immediate.is_none() {
+                server.tick(clocks.server_ms, mut tx)
+                collect_tx(mut out, false, mut tx)
+                immediate = server.poll_event()
+            }
+            echo_server_events(mut server, move immediate, clocks.server_ms, mut tx, mut out)?
+            // Flush any ACK queued when an immediate Connected event cut service short.
             server.tick(clocks.server_ms, mut tx)
             collect_tx(mut out, false, mut tx)
         } else {
             clocks.client_ms = next_sent_time(recorded, next_idx, true, has_crc, clocks.client_ms)?
-            let ev = service_step(mut client, clocks.client_ms, srv_addr, pkt, true, mut tx, mut out)
-            let _ = ev
-            while client.poll_event() is .Some(_) {}
-            // Flush any queued ACK+PING that an immediate Connected event deferred.
             client.tick(clocks.client_ms, mut tx)
             collect_tx(mut out, true, mut tx)
+            while delivered < batch_end {
+                let pkt = out[delivered].bytes.clone()
+                delivered += 1
+                client.receive(clocks.client_ms, srv_addr, pkt)
+                if client.event_ready() {
+                    let _ = client.poll_event()
+                    break
+                }
+            }
+            client.tick(clocks.client_ms, mut tx)
+            collect_tx(mut out, true, mut tx)
+            while client.poll_event() is .Some(_) {}
         }
 
         if !scenario_sent && out.len() == 4 && name != "handshake" {
@@ -214,6 +220,13 @@ priv fn replay(mode: str, name: str, recorded: Vec<Recorded>) -> Vec<Recorded> f
             clocks.client_ms = next_sent_time(recorded, 4, true, has_crc, clocks.client_ms)?
             if name == "reliable_small" {
                 client.send(peer_id, 0, std.bytes.of_str("hello, blenet"), .Reliable)?
+                client.flush(clocks.client_ms, mut tx)
+            } else if name == "reliable_frag_5000" {
+                let big: Vec<u8> = Vec.with_capacity<u8>(5000)
+                for i in 0..5000 {
+                    big.push(((i * 31 + 7) & 0xFF).to_u8())
+                }
+                client.send(peer_id, 0, big, .Reliable)?
                 client.flush(clocks.client_ms, mut tx)
             } else if name == "unreliable" {
                 client.send(peer_id, 1, std.bytes.of_str("unreliable"), .Unreliable { unreliable_fragments: false })?
@@ -298,12 +311,13 @@ test "side clocks advance independently on recorded sessions" {
 }
 
 @tag("fs")
-test "two engines reproduce non-fragment recorded C sessions byte for byte" {
+test "two engines reproduce every recorded C session byte for byte" {
     provide { std.sys.SystemFs } {
         let modes: Vec<str> = ["plain", "crc", "crc-rc"]
         let names: Vec<str> = [
             "handshake",
             "reliable_small",
+            "reliable_frag_5000",
             "unreliable",
             "unsequenced",
             "ping",
