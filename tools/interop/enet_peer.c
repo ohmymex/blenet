@@ -1,121 +1,286 @@
-// Reference peer built on upstream ENet 1.3.18, used to test blenet interop.
-//
-//   enet_peer server PORT [--crc] [--rc]
-//       Echoes every packet back on the same channel with the same flags.
-//   enet_peer client HOST PORT [--crc] [--rc]
-//       Sends a reliable 13-byte message on channel 0, a reliable 5000-byte
-//       message on channel 0 (forces fragmentation), and an unreliable message
-//       on channel 1, then waits for the echoes and disconnects.
-//
-// --crc sets host->checksum = enet_crc32; --rc enables the range coder.
-// One line per event goes to stdout so a test can match on it.
-// Exit code 0 means every expected echo arrived.
-
+// Reference peer for wire tests against upstream ENet 1.3.18.
 #include <enet/enet.h>
+#include <errno.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-static void configure(ENetHost *host, int argc, char **argv) {
-    for (int i = 0; i < argc; i++) {
-        if (strcmp(argv[i], "--crc") == 0) host->checksum = enet_crc32;
-        if (strcmp(argv[i], "--rc") == 0) enet_host_compress_with_range_coder(host);
-    }
+typedef struct {
+    const char *hostname;
+    unsigned port, burst, wait_ms, disconnect_ms;
+    int crc, rc;
+    enum { GRACEFUL, LATER, NOW } disconnect;
+} Options;
+
+static int number(const char *arg, unsigned *out) {
+    char *end;
+    if (*arg < '0' || *arg > '9') return 0;
+    errno = 0;
+    unsigned long n = strtoul(arg, &end, 10);
+    if (errno || *end || n > UINT32_MAX) return 0;
+    *out = (unsigned)n;
+    return 1;
 }
 
-static int run_server(int port, int argc, char **argv) {
-    ENetAddress address = { .host = ENET_HOST_ANY, .port = (enet_uint16)port };
-    ENetHost *host = enet_host_create(&address, 32, 2, 0, 0);
-    if (host == NULL) { fprintf(stderr, "server: enet_host_create failed\n"); return 1; }
-    configure(host, argc, argv);
-    printf("listening %d\n", port);
+static int parse_options(Options *o, int argc, char **argv) {
+    if (argc < 3) return 0;
+    int i = 2;
+    if (!strcmp(argv[1], "client") && argc >= 4) o->hostname = argv[i++];
+    else if (strcmp(argv[1], "server")) return 0;
+    if (!number(argv[i++], &o->port) || !o->port || o->port > UINT16_MAX) return 0;
+
+    while (i < argc) {
+        const char *arg = argv[i++];
+        if (!strcmp(arg, "--crc")) o->crc = 1;
+        else if (!strcmp(arg, "--rc")) o->rc = 1;
+        else if (!o->hostname || i == argc) return 0;
+        else if (!strcmp(arg, "--burst")) {
+            if (!number(argv[i++], &o->burst)) return 0;
+        } else if (!strcmp(arg, "--wait-ms")) {
+            if (!number(argv[i++], &o->wait_ms)) return 0;
+            o->disconnect_ms = o->wait_ms;
+        } else if (!strcmp(arg, "--disconnect")) {
+            const char *mode = argv[i++];
+            if (!strcmp(mode, "graceful")) o->disconnect = GRACEFUL;
+            else if (!strcmp(mode, "later")) o->disconnect = LATER;
+            else if (!strcmp(mode, "now")) o->disconnect = NOW;
+            else return 0;
+        } else return 0;
+    }
+    return 1;
+}
+
+static int send_packet(ENetPeer *peer, enet_uint8 channel, const void *bytes,
+                       size_t size, unsigned flags) {
+    ENetPacket *packet = enet_packet_create(bytes, size, flags);
+    if (!packet) return 0;
+    if (enet_peer_send(peer, channel, packet) == 0) return 1;
+    enet_packet_destroy(packet);
+    return 0;
+}
+
+static int run_server(ENetHost *host, unsigned port) {
+    printf("listening %u\n", port);
     fflush(stdout);
 
     ENetEvent event;
     for (;;) {
-        while (enet_host_service(host, &event, 100) > 0) {
-            switch (event.type) {
-            case ENET_EVENT_TYPE_CONNECT:
-                printf("connect peer=%u\n", event.peer->incomingPeerID);
-                break;
-            case ENET_EVENT_TYPE_RECEIVE: {
-                printf("recv ch=%u len=%zu flags=%u\n", event.channelID,
-                       event.packet->dataLength, event.packet->flags);
-                ENetPacket *echo = enet_packet_create(event.packet->data,
-                    event.packet->dataLength,
-                    event.packet->flags & (ENET_PACKET_FLAG_RELIABLE | ENET_PACKET_FLAG_UNSEQUENCED));
-                enet_peer_send(event.peer, event.channelID, echo);
-                enet_packet_destroy(event.packet);
-                break;
-            }
-            case ENET_EVENT_TYPE_DISCONNECT:
-                printf("disconnect peer=%u\n", event.peer->incomingPeerID);
-                break;
-            default:
-                break;
-            }
-            fflush(stdout);
+        int rc = enet_host_service(host, &event, 100);
+        if (rc < 0) {
+            fprintf(stderr, "server: enet_host_service failed\n");
+            return 1;
         }
+        if (!rc) continue;
+        switch (event.type) {
+        case ENET_EVENT_TYPE_CONNECT:
+            printf("connect peer=%u\n", event.peer->incomingPeerID);
+            break;
+        case ENET_EVENT_TYPE_RECEIVE: {
+            ENetPacket *p = event.packet;
+            printf("recv ch=%u len=%zu flags=%u\n", event.channelID, p->dataLength, p->flags);
+            int sent = send_packet(event.peer, event.channelID, p->data, p->dataLength,
+                                   p->flags & (ENET_PACKET_FLAG_RELIABLE | ENET_PACKET_FLAG_UNSEQUENCED));
+            enet_packet_destroy(p);
+            if (!sent) {
+                fprintf(stderr, "server: cannot queue echo\n");
+                return 1;
+            }
+            break;
+        }
+        case ENET_EVENT_TYPE_DISCONNECT:
+            printf("disconnect peer=%u\n", event.peer->incomingPeerID);
+            break;
+        default:
+            break;
+        }
+        fflush(stdout);
     }
 }
 
-static int run_client(const char *hostname, int port, int argc, char **argv) {
-    ENetHost *host = enet_host_create(NULL, 1, 2, 0, 0);
-    if (host == NULL) { fprintf(stderr, "client: enet_host_create failed\n"); return 1; }
-    configure(host, argc, argv);
+static enet_uint8 big[5000];
 
-    ENetAddress address = { .port = (enet_uint16)port };
-    if (enet_address_set_host(&address, hostname) != 0) {
-        fprintf(stderr, "client: cannot resolve %s\n", hostname);
+static size_t burst_message(unsigned i, enet_uint8 *bytes) {
+    size_t size = i % 10 == 9 ? 3000 : 16;
+    enet_uint32 id = ENET_HOST_TO_NET_32(i);
+    memcpy(bytes, &id, sizeof id);
+    for (size_t k = 4; k < size; k++) bytes[k] = (enet_uint8)(i * 31 + k * 7);
+    return size;
+}
+
+static int send_messages(ENetPeer *peer, unsigned burst) {
+    for (size_t i = 0; i < sizeof big; i++) big[i] = (enet_uint8)(i * 31 + 7);
+    if (!send_packet(peer, 0, "hello, blenet", 13, ENET_PACKET_FLAG_RELIABLE) ||
+        !send_packet(peer, 0, big, sizeof big, ENET_PACKET_FLAG_RELIABLE) ||
+        !send_packet(peer, 1, "unreliable", 10, 0) ||
+        !send_packet(peer, 1, "unsequenced", 11, ENET_PACKET_FLAG_UNSEQUENCED)) return 0;
+
+    enet_uint8 bytes[3000];
+    for (unsigned i = 0; i < burst; i++) {
+        size_t size = burst_message(i, bytes);
+        if (!send_packet(peer, i % 2, bytes, size, ENET_PACKET_FLAG_RELIABLE)) return 0;
+    }
+    return 1;
+}
+
+typedef struct {
+    int small_ok, big, unreliable, unsequenced;
+    unsigned total, received, next[2], duplicates;
+    int bad;
+    enet_uint8 *seen;
+} Echoes;
+
+static void record_burst(Echoes *e, unsigned channel, const ENetPacket *p) {
+    enet_uint32 id;
+    if (p->dataLength < sizeof id) {
+        e->bad = 1;
+        return;
+    }
+    memcpy(&id, p->data, sizeof id);
+    unsigned i = ENET_NET_TO_HOST_32(id);
+    enet_uint8 expected[3000];
+    if (i >= e->total || channel != i % 2 || p->flags != ENET_PACKET_FLAG_RELIABLE ||
+        p->dataLength != burst_message(i, expected) || memcmp(p->data, expected, p->dataLength)) {
+        e->bad = 1;
+        return;
+    }
+    if (e->seen[i]) {
+        e->duplicates++;
+        return;
+    }
+    if (e->next[channel] != i || (channel == 0 && !e->big)) e->bad = 1;
+    e->next[channel] += 2;
+    e->seen[i] = 1;
+    e->received++;
+}
+
+static void record_echo(Echoes *e, unsigned channel, const ENetPacket *p) {
+    printf("echo ch=%u len=%zu\n", channel, p->dataLength);
+    if (!channel && p->flags == ENET_PACKET_FLAG_RELIABLE && p->dataLength == 13 &&
+        !memcmp(p->data, "hello, blenet", 13)) {
+        if (e->small_ok) e->bad = 1;
+        e->small_ok = 1;
+    } else if (!channel && p->flags == ENET_PACKET_FLAG_RELIABLE && p->dataLength == sizeof big &&
+               !memcmp(p->data, big, sizeof big)) {
+        if (!e->small_ok || e->big) e->bad = 1;
+        e->big = 1;
+    } else if (channel == 1 && !p->flags && p->dataLength == 10 && !memcmp(p->data, "unreliable", 10)) {
+        e->unreliable = 1;
+    } else if (channel == 1 && p->flags == ENET_PACKET_FLAG_UNSEQUENCED && p->dataLength == 11 &&
+               !memcmp(p->data, "unsequenced", 11)) {
+        e->unsequenced = 1;
+    } else {
+        record_burst(e, channel, p);
+    }
+}
+
+// enet_host_service can sleep for the entire timeout without retransmitting.
+static int next_event(ENetHost *host, ENetEvent *event, unsigned start, unsigned timeout) {
+    for (;;) {
+        unsigned elapsed = enet_time_get() - start;
+        if (elapsed >= timeout) return 0;
+        unsigned left = timeout - elapsed;
+        int rc = enet_host_service(host, event, left < 100 ? left : 100);
+        if (rc < 0) fprintf(stderr, "client: enet_host_service failed\n");
+        if (rc) return rc;
+    }
+}
+
+static int complete(const Echoes *e) {
+    return e->small_ok && e->big && e->received == e->total;
+}
+
+static int exchange(ENetPeer *peer, const Options *o, Echoes *e) {
+    if (!send_messages(peer, o->burst)) {
+        fprintf(stderr, "client: cannot queue messages\n");
+        return 0;
+    }
+    ENetEvent event;
+    unsigned start = enet_time_get();
+    unsigned timeout = o->wait_ms;
+    int draining = 0;
+    for (;;) {
+        int rc = next_event(peer->host, &event, start, timeout);
+        if (rc < 0 || (rc && event.type == ENET_EVENT_TYPE_DISCONNECT)) return 0;
+        if (!rc) break;
+        if (event.type != ENET_EVENT_TYPE_RECEIVE) continue;
+        record_echo(e, event.channelID, event.packet);
+        enet_packet_destroy(event.packet);
+        if (!draining && complete(e)) {
+            // Allow late unreliable echoes and check for duplicate reliable packets.
+            draining = 1;
+            start = enet_time_get();
+            timeout = 200;
+        }
+    }
+
+    if (o->disconnect == NOW) {
+        enet_peer_disconnect_now(peer, 0);
         return 1;
     }
-    ENetPeer *peer = enet_host_connect(host, &address, 2, 0);
+    if (o->disconnect == LATER) enet_peer_disconnect_later(peer, 0);
+    else enet_peer_disconnect(peer, 0);
+    start = enet_time_get();
+    while (next_event(peer->host, &event, start, o->disconnect_ms) > 0) {
+        if (event.type == ENET_EVENT_TYPE_DISCONNECT) return 1;
+        if (event.type == ENET_EVENT_TYPE_RECEIVE) {
+            record_echo(e, event.channelID, event.packet);
+            enet_packet_destroy(event.packet);
+        }
+    }
+    return 0;
+}
+
+static int run_client(ENetHost *host, ENetAddress *address, const Options *o) {
+    if (enet_address_set_host(address, o->hostname) != 0) {
+        fprintf(stderr, "client: cannot resolve %s\n", o->hostname);
+        return 1;
+    }
+    ENetPeer *peer = enet_host_connect(host, address, 2, 0);
     ENetEvent event;
-    if (enet_host_service(host, &event, 5000) <= 0 || event.type != ENET_EVENT_TYPE_CONNECT) {
+    if (!peer || next_event(host, &event, enet_time_get(), 5000) <= 0 ||
+        event.type != ENET_EVENT_TYPE_CONNECT) {
         printf("connect timeout\n");
         return 1;
     }
     printf("connected\n");
 
-    static char big[5000];
-    for (size_t i = 0; i < sizeof big; i++) big[i] = (char)(i * 31 + 7);
-    enet_peer_send(peer, 0, enet_packet_create("hello, blenet", 13, ENET_PACKET_FLAG_RELIABLE));
-    enet_peer_send(peer, 0, enet_packet_create(big, sizeof big, ENET_PACKET_FLAG_RELIABLE));
-    enet_peer_send(peer, 1, enet_packet_create("unreliable", 10, 0));
-
-    int small_ok = 0, big_ok = 0, unreliable_seen = 0;
-    for (int waited = 0; waited < 5000 && !(small_ok && big_ok); waited += 100) {
-        while (enet_host_service(host, &event, 100) > 0) {
-            if (event.type != ENET_EVENT_TYPE_RECEIVE) continue;
-            ENetPacket *p = event.packet;
-            printf("echo ch=%u len=%zu\n", event.channelID, p->dataLength);
-            if (p->dataLength == 13 && memcmp(p->data, "hello, blenet", 13) == 0) small_ok = 1;
-            if (p->dataLength == sizeof big && memcmp(p->data, big, sizeof big) == 0) big_ok = 1;
-            if (event.channelID == 1) unreliable_seen = 1;
-            enet_packet_destroy(p);
+    Echoes e = { .total = o->burst, .next = {0, 1} };
+    if (e.total) {
+        e.seen = calloc(e.total, 1);
+        if (!e.seen) {
+            fprintf(stderr, "client: cannot allocate burst tracker\n");
+            return 1;
         }
     }
-
-    enet_peer_disconnect(peer, 0);
-    int disconnected = 0;
-    while (!disconnected && enet_host_service(host, &event, 3000) > 0) {
-        if (event.type == ENET_EVENT_TYPE_RECEIVE) enet_packet_destroy(event.packet);
-        if (event.type == ENET_EVENT_TYPE_DISCONNECT) disconnected = 1;
-    }
-    printf("small=%d big=%d unreliable=%d disconnected=%d\n", small_ok, big_ok, unreliable_seen, disconnected);
-    enet_host_destroy(host);
-    // Unreliable delivery is not guaranteed, so it does not affect the exit code.
-    return (small_ok && big_ok && disconnected) ? 0 : 1;
+    int disconnected = exchange(peer, o, &e);
+    free(e.seen);
+    printf("burst=%u/%u order=%s dup=%u\n", e.received, e.total, e.bad ? "bad" : "ok", e.duplicates);
+    printf("small=%d big=%d unreliable=%d unsequenced=%d disconnected=%d\n",
+           e.small_ok, e.big, e.unreliable, e.unsequenced, disconnected);
+    return complete(&e) && !e.bad && !e.duplicates && disconnected ? 0 : 1;
 }
 
 int main(int argc, char **argv) {
+    Options o = { .wait_ms = 5000, .disconnect_ms = 3000 };
+    if (!parse_options(&o, argc, argv)) {
+        fprintf(stderr, "usage: enet_peer server PORT [--crc] [--rc]\n"
+                        "       enet_peer client HOST PORT [--crc] [--rc] [--burst N] [--wait-ms N]\n"
+                        "                        [--disconnect graceful|later|now]\n");
+        return 2;
+    }
     if (enet_initialize() != 0) { fprintf(stderr, "enet_initialize failed\n"); return 1; }
     atexit(enet_deinitialize);
-    if (argc >= 3 && strcmp(argv[1], "server") == 0)
-        return run_server(atoi(argv[2]), argc - 3, argv + 3);
-    if (argc >= 4 && strcmp(argv[1], "client") == 0)
-        return run_client(argv[2], atoi(argv[3]), argc - 4, argv + 4);
-    fprintf(stderr, "usage: enet_peer server PORT [--crc] [--rc]\n"
-                    "       enet_peer client HOST PORT [--crc] [--rc]\n");
-    return 2;
+    ENetAddress address = { .host = ENET_HOST_ANY, .port = (enet_uint16)o.port };
+    ENetHost *host = enet_host_create(o.hostname ? NULL : &address, o.hostname ? 1 : 32, 2, 0, 0);
+    if (!host) { fprintf(stderr, "enet_host_create failed\n"); return 1; }
+    if (o.crc) host->checksum = enet_crc32;
+    if (o.rc && enet_host_compress_with_range_coder(host) != 0) {
+        fprintf(stderr, "cannot enable range coder\n");
+        enet_host_destroy(host);
+        return 1;
+    }
+    int rc = o.hostname ? run_client(host, &address, &o) : run_server(host, o.port);
+    enet_host_destroy(host);
+    return rc;
 }
