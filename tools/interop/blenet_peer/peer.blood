@@ -1,0 +1,9 @@
+namespace blenet_peer
+
+/// Uses the command line of `enet_peer.c` and its exit status 2 for a usage error, so
+/// `matrix.sh` can run either binary on each side of a row.
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: blenet_peer server PORT [--crc] [--rc]")
+    std.sys.Stdio.eprintln("       blenet_peer client HOST PORT [--crc] [--rc] [--burst N] [--wait-ms N] [--disconnect graceful|later|now]")
+    2
+}

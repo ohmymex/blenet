@@ -1,0 +1,5 @@
+Package {
+    name: "bench"
+    caps: [.Net, .Clock, .Random]
+    deps: [Dep { name: "blenet", caps: [.Net, .Clock, .Random] }]
+}
