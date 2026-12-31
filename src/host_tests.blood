@@ -41,3 +41,301 @@ test "socket errors map to the 5aa1b68 actions" {
     assert recv_action(io(.Other { code: std.os.EINTR })) == .Skip
     assert recv_action(io(.Invalid)) == .Fail
 }
+
+@tag("sim")
+test "an event-producing datagram returns before acks go out" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        sim_start()
+        let server = Host.open(sim_addr(40001), Config { peer_count: 4 })?
+        defer { let _ = try server.close() }
+        let client = Host.open(sim_addr(40002), Config { peer_count: 1 })?
+        defer { let _ = try client.close() }
+        let _ = client.connect(sim_addr(40001), 2, 0)?
+        assert client.service(0)? is .None
+        assert server.service(0)? is .None
+        assert client.service(0)? is .Some(.Connected { .. })
+        assert server.service(0)? is .None
+        assert server.stats().received_datagrams == 1
+        assert client.service(0)? is .None
+        assert server.service(0)? is .Some(.Connected { .. })
+        assert server.stats().received_datagrams == 2
+    }
+}
+
+@tag("sim")
+test "service retransmits inside a long timeout and returns at the timeout" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        sim_start()
+        let sink = sink_open(40999)?
+        defer std.sys.Net.close_quiet(move sink)
+        let h = Host.open(sim_addr(40002), Config { peer_count: 1 })?
+        defer { let _ = try h.close() }
+        let _ = h.connect(sim_addr(40999), 1, 0)?
+        let t0 = host_now_ms()
+        assert h.service(2000)? is .None
+        assert time_difference(host_now_ms(), t0) == 2000
+        assert sink_read(sink)?.len() == 3
+    }
+}
+
+@tag("sim")
+test "two hosts connect over SimNet" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        sim_start()
+        let server = Host.open(sim_addr(40001), Config { peer_count: 4 })?
+        defer { let _ = try server.close() }
+        let client = Host.open(sim_addr(40002), Config { peer_count: 1 })?
+        defer { let _ = try client.close() }
+        let id = client.connect(sim_addr(40001), 2, 42)?
+        let got = pump(mut client, mut server, 1100)?
+        assert got.a.len() == 1
+        assert got.a[0] is .Connected { .. }
+        assert got.b.len() == 1
+        assert got.b[0] is .Connected { remote, data: 42, .. } && remote == sim_addr(40002)
+        assert client.peer_info(id)?.state == .Connected
+    }
+}
+
+@tag("sim")
+test "service drains at most 256 datagrams per round" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        sim_start()
+        let h = Host.open(sim_addr(40001), Config { peer_count: 1 })?
+        defer { let _ = try h.close() }
+        let sender = sink_open(40010)?
+        defer std.sys.Net.close_quiet(move sender)
+        for _ in 0..300 {
+            let _ = std.sys.Net.send_to(sender, sim_addr(40001), [0xFFu8])?
+        }
+        assert h.service(0)? is .None
+        assert h.stats().received_datagrams == 256
+        assert h.service(0)? is .None
+        assert h.stats().received_datagrams == 300
+    }
+}
+
+@tag("sim")
+test "a zero-length datagram ends the receive round" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        sim_start()
+        let h = Host.open(sim_addr(40001), Config { peer_count: 1 })?
+        defer { let _ = try h.close() }
+        let sender = sink_open(40010)?
+        defer std.sys.Net.close_quiet(move sender)
+        let _ = std.sys.Net.send_to(sender, sim_addr(40001), [1u8])?
+        let _ = std.sys.Net.send_to(sender, sim_addr(40001), [])?
+        let _ = std.sys.Net.send_to(sender, sim_addr(40001), [2u8])?
+        assert h.service(0)? is .None
+        assert h.stats().received_datagrams == 1
+        assert h.service(0)? is .None
+        assert h.stats().received_datagrams == 2
+    }
+}
+
+@tag("sim")
+test "oversized datagrams are skipped without counting" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        sim_start()
+        let h = Host.open(sim_addr(40001), Config { peer_count: 1, intercept: .Some(emit_all) })?
+        defer { let _ = try h.close() }
+        let sender = sink_open(40010)?
+        defer std.sys.Net.close_quiet(move sender)
+        let big: Vec<u8> = Vec.filled(5000, 9u8)
+        let _ = std.sys.Net.send_to(sender, sim_addr(40001), big)?
+        let _ = std.sys.Net.send_to(sender, sim_addr(40001), [1u8, 2u8, 3u8, 4u8])?
+        let ev = h.service(0)?
+        assert ev is .Some(.Intercepted { bytes, .. }) && bytes == [1u8, 2u8, 3u8, 4u8]
+        assert h.stats().received_datagrams == 1
+    }
+}
+
+@tag("sim")
+test "service wakes on an arriving datagram" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        sim_start()
+        std.sim.Env.set_net_faults(std.sim.NetFaults { base_delay_ns: 20_000_000u64 })
+        let h = Host.open(sim_addr(40001), Config { peer_count: 1, intercept: .Some(emit_all) })?
+        defer { let _ = try h.close() }
+        let sender = sink_open(40010)?
+        defer std.sys.Net.close_quiet(move sender)
+        let t0 = host_now_ms()
+        let _ = std.sys.Net.send_to(sender, sim_addr(40001), [5u8, 6u8, 7u8, 8u8])?
+        let ev = h.service(5000)?
+        assert ev is .Some(.Intercepted { bytes, .. }) && bytes == [5u8, 6u8, 7u8, 8u8]
+        assert time_difference(host_now_ms(), t0) == 20
+    }
+}
+
+@tag("sim")
+test "huge timeouts wait instead of returning at once" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        sim_start()
+        std.sim.Env.set_net_faults(std.sim.NetFaults { base_delay_ns: 20_000_000u64 })
+        let h = Host.open(sim_addr(40001), Config { peer_count: 1, intercept: .Some(emit_all) })?
+        defer { let _ = try h.close() }
+        let sender = sink_open(40010)?
+        defer std.sys.Net.close_quiet(move sender)
+        let t0 = host_now_ms()
+        let _ = std.sys.Net.send_to(sender, sim_addr(40001), [1u8, 2u8])?
+        let ev = h.service(0xFFFFFFFF)?
+        assert ev is .Some(.Intercepted { .. })
+        assert time_difference(host_now_ms(), t0) == 20
+    }
+}
+
+@tag("sim")
+test "disconnect_now reaches the peer before close" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        sim_start()
+        let server = Host.open(sim_addr(40001), Config { peer_count: 4 })?
+        defer { let _ = try server.close() }
+        let client = Host.open(sim_addr(40002), Config { peer_count: 1 })?
+        let r: Result<(), Error> = try {
+            let id = client.connect(sim_addr(40001), 2, 0)?
+            let _ = try { let _ = pump(mut client, mut server, 1100)? } catch { std.sys.IoError { .. } => {} }
+            client.disconnect_now(id, 3)?
+        }
+        client.close()?
+        assert r.is_ok()
+        assert server.service(0)? is .Some(.Disconnected { data: 3, reason: .Remote, .. })
+    }
+}
+
+@tag("sim")
+test "flush sends queued packets at once" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        sim_start()
+        let server = Host.open(sim_addr(40001), Config { peer_count: 4 })?
+        defer { let _ = try server.close() }
+        let client = Host.open(sim_addr(40002), Config { peer_count: 1 })?
+        defer { let _ = try client.close() }
+        let id = client.connect(sim_addr(40001), 2, 0)?
+        let _ = pump(mut client, mut server, 1100)?
+        client.send(id, 0, [0x42u8, 0x43u8], .Reliable)?
+        client.flush()
+        let ev = server.service(0)?
+        assert ev is .Some(.Received { bytes, .. }) && bytes == [0x42u8, 0x43u8]
+    }
+}
+
+@tag("sim")
+test "stats count datagrams that reached the socket" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        sim_start()
+        let server = Host.open(sim_addr(40001), Config { peer_count: 4 })?
+        defer { let _ = try server.close() }
+        let client = Host.open(sim_addr(40002), Config { peer_count: 1 })?
+        defer { let _ = try client.close() }
+        let id = client.connect(sim_addr(40001), 2, 0)?
+        let _ = pump(mut client, mut server, 1100)?
+        client.send(id, 0, [1u8, 2u8, 3u8], .Reliable)?
+        let _ = pump(mut client, mut server, 1200)?
+        assert client.stats().sent_datagrams == server.stats().received_datagrams
+        assert server.stats().sent_datagrams == client.stats().received_datagrams
+        assert client.stats().sent_bytes == server.stats().received_bytes
+        assert server.stats().sent_bytes == client.stats().received_bytes
+    }
+}
+
+@tag("sim")
+test "blocked sends are kept in order for the next call" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        std.sim.Env.seed(3)
+        sim_start()
+        let server = Host.open(sim_addr(40001), Config { peer_count: 4 })?
+        defer { let _ = try server.close() }
+        let client = Host.open(sim_addr(40002), Config { peer_count: 1 })?
+        defer { let _ = try client.close() }
+        let id = client.connect(sim_addr(40001), 2, 0)?
+        let _ = pump(mut client, mut server, 1100)?
+        std.sim.Env.set_net_faults(std.sim.NetFaults { eagain_one_in: 2 })
+
+        let received: Vec<u8> = []
+        for i in 0..50 {
+            let payload: Vec<u8> = Vec.filled(16, i.to_u8())
+            client.send(id, 0, payload, .Unreliable { unreliable_fragments: false })?
+            while client.service(0)? is .Some(_) {}
+            while server.service(0)? is .Some(ev) {
+                if ev is .Received { bytes, .. } { received.push(bytes[0]) }
+            }
+            advance_ms(1)
+        }
+        // Drain any datagram still queued behind EAGAIN after the last send.
+        for _ in 0..200 {
+            while client.service(0)? is .Some(_) {}
+            while server.service(0)? is .Some(ev) {
+                if ev is .Received { bytes, .. } { received.push(bytes[0]) }
+            }
+            advance_ms(1)
+        }
+        assert received.len() == 50
+        for i in 0..50 {
+            assert received[i] == i.to_u8()
+        }
+        assert client.stats().sent_datagrams == server.stats().received_datagrams
+    }
+}
+
+@tag("sim")
+test "each connect gets a fresh connect id" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed } {
+        sim_start()
+        let sink1 = sink_open(40991)?
+        defer std.sys.Net.close_quiet(move sink1)
+        let sink2 = sink_open(40992)?
+        defer std.sys.Net.close_quiet(move sink2)
+        let h = Host.open(sim_addr(40002), Config { peer_count: 2 })?
+        defer { let _ = try h.close() }
+        let _ = h.connect(sim_addr(40991), 1, 0)?
+        let _ = h.connect(sim_addr(40992), 1, 0)?
+        assert h.service(0)? is .None
+        let d1 = sink_read(sink1)?
+        let d2 = sink_read(sink2)?
+        assert d1.len() == 1 && d2.len() == 1
+        assert connect_id_of(d1[0]) != connect_id_of(d2[0])
+    }
+}
+
+@tag("sim")
+test "an invalid config leaves no socket behind" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        sim_start()
+        let bad_field = ""
+        try {
+            let bad = Host.open(sim_addr(40001), Config { peer_count: 0 })?
+            let _ = try bad.close()
+        } catch {
+            Error.InvalidConfig { field } => bad_field = field,
+            _ => bad_field = "other",
+        }
+        assert bad_field == "peer_count"
+        assert std.sim.NetCtrl.open_socket_count() == 0
+        let h = Host.open(sim_addr(40001), Config { peer_count: 1 })?
+        defer { let _ = try h.close() }
+        assert std.sim.NetCtrl.open_socket_count() == 1
+    }
+}
+
+@tag("sim")
+test "a failed open or a close leaves no socket behind" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        sim_start()
+        let h1 = Host.open(sim_addr(40001), Config { peer_count: 1 })?
+        let failed = false
+        try {
+            let dup = Host.open(sim_addr(40001), Config { peer_count: 1 })?
+            let _ = try dup.close()
+        } catch {
+            std.sys.IoError { .. } => failed = true,
+            _ => {},
+        }
+        let open_count = std.sim.NetCtrl.open_socket_count()
+        h1.close()?
+        assert failed
+        assert open_count == 1
+        assert std.sim.NetCtrl.open_socket_count() == 0
+        let h2 = Host.open(sim_addr(40001), Config { peer_count: 1 })?
+        h2.close()?
+        assert std.sim.NetCtrl.open_socket_count() == 0
+    }
+}

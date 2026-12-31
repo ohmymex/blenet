@@ -1,0 +1,91 @@
+namespace blenet
+
+priv struct Pumped {
+    a: Vec<Event>
+    b: Vec<Event>
+}
+
+priv fn sim_start() needs { std.sim.ClockCtrl, std.sim.NetCtrl } {
+    std.sim.Env.advance_ns(1_000_000_000u64)
+}
+
+priv fn advance_ms(ms: u32) needs { std.sim.ClockCtrl, std.sim.NetCtrl } {
+    std.sim.Env.advance_ns(ms.to_u64() * 1_000_000u64)
+}
+
+priv fn sim_addr(port: u16) -> std.sys.SocketAddr {
+    std.sys.SocketAddr.localhost(port)
+}
+
+priv fn pump(
+    mut a: Host,
+    mut b: Host,
+    until_ms: u32,
+) -> Pumped needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sim.ClockCtrl, std.sim.NetCtrl } fails { std.sys.IoError } {
+    let out_a: Vec<Event> = []
+    let out_b: Vec<Event> = []
+    while time_less(host_now_ms(), until_ms) {
+        while a.service(0)? is .Some(ev) { out_a.push(move ev) }
+        while b.service(0)? is .Some(ev) { out_b.push(move ev) }
+        advance_ms(1)
+    }
+    while a.service(0)? is .Some(ev) { out_a.push(move ev) }
+    while b.service(0)? is .Some(ev) { out_b.push(move ev) }
+    Pumped { a: move out_a, b: move out_b }
+}
+
+priv fn sink_open(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.bind_udp(sim_addr(port))?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    fd
+}
+
+priv fn sink_read(fd: std.os.Fd) -> Vec<Vec<u8>> needs { std.sys.Net } fails { std.sys.IoError } {
+    let out: Vec<Vec<u8>> = []
+    let rx = std.bytes.Bytes.with_capacity(4096)
+    loop {
+        rx.clear()
+        let r = try std.sys.Net.recv_from(fd, mut rx, 4096)
+        match r {
+            .Ok(info) => {
+                if info.len == 0 { break }
+                out.push(rx.view_of().to_vec())
+            },
+            .Err(err) => {
+                if err.kind is .WouldBlock { break }
+                if err.is_interrupted() { continue }
+                fail err
+            },
+        }
+    }
+    out
+}
+
+priv fn emit_all(_remote: std.sys.SocketAddr, mut _datagram: std.bytes.Bytes) -> Verdict {
+    .Emit
+}
+
+priv fn received_payloads(events: Vec<Event>, channel: u8) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for i in 0..events.len() {
+        if events[i] is .Received { channel: ch, bytes, .. } && ch == channel {
+            out.push(bytes.clone())
+        }
+    }
+    out
+}
+
+priv fn connect_id_of(datagram: [u8]) -> u32 {
+    let .Ok(dh) = try blenet.wire.read_header(datagram, false) else { assert false }
+    let body = datagram[dh.body_offset..]
+    let cursor = blenet.wire.CommandCursor.new()
+    let .Some(cmd) = cursor.next(body) else { assert false }
+    match cmd.body {
+        .Connect(c) => c.connect_id,
+        _ => {
+            assert false
+            0u32
+        },
+    }
+}

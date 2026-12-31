@@ -62,3 +62,126 @@ priv fn recv_action(e: std.sys.IoError) -> RecvAction {
     }
     .Fail
 }
+
+/// Port of enet_socket_send loop in enet_protocol_send_outgoing_commands (protocol.c).
+@overflow(wrap)
+priv fn send_tx(mut h: Host) -> bool needs { std.sys.Net } {
+    let len = h.tx.len()
+    while h.tx_sent < len {
+        let remote = h.tx.remote(h.tx_sent)
+        let datagram = h.tx.datagram(h.tx_sent)
+        let r = try std.sys.Net.send_to(h.socket, remote, datagram)
+        match r {
+            .Ok(_) => {
+                h.sent_datagrams += 1
+                h.sent_bytes += datagram.len()
+                h.tx_sent += 1
+            },
+            .Err(err) => {
+                match send_action(err) {
+                    .Keep => return false,
+                    .Retry => continue,
+                    .Drop => h.tx_sent += 1,
+                }
+            },
+        }
+    }
+    h.tx.clear()
+    h.tx_sent = 0
+    true
+}
+
+/// Port of enet_protocol_receive_incoming_commands receive loop (protocol.c).
+priv fn drain_rx(mut h: Host, now: u32) needs { std.sys.Net } fails { std.sys.IoError } {
+    let max_mtu = blenet.wire.MAXIMUM_MTU.to_u64()
+    for _ in 0..RECEIVE_ROUND_LIMIT {
+        h.rx.clear()
+        let r = try std.sys.Net.recv_from(h.socket, mut h.rx, max_mtu)
+        match r {
+            .Ok(info) => {
+                if info.len == 0 { return }
+                h.engine.receive(now, info.addr, h.rx.view_of())
+                if h.engine.event_ready() { return }
+            },
+            .Err(err) => {
+                match recv_action(err) {
+                    .Stop => return,
+                    .Skip => continue,
+                    .Fail => fail err,
+                }
+            },
+        }
+    }
+}
+
+/// Port of enet_host_service (protocol.c).
+pub fn Host.service(mut h: Host, timeout_ms: u32) -> Option<Event>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError }
+{
+    if h.engine.poll_event() is .Some(ev) { return .Some(move ev) }
+    let now = host_now_ms()
+    let end = now.wrapping_add(clamp_timeout(timeout_ms))
+    loop {
+        h.service_time = now
+        if send_tx(mut h) {
+            h.engine.tick(now, mut h.tx)
+            let _ = send_tx(mut h)
+        }
+        if h.engine.event_ready() { return h.engine.poll_event() }
+        drain_rx(mut h, now)?
+        if h.engine.event_ready() { return h.engine.poll_event() }
+        if send_tx(mut h) {
+            h.engine.tick(now, mut h.tx)
+            let _ = send_tx(mut h)
+        }
+        if h.engine.poll_event() is .Some(ev) { return .Some(move ev) }
+        now = host_now_ms()
+        if time_greater_equal(now, end) { return .None }
+        let ms = wait_ms(now, end, h.engine.next_deadline(now), h.tx_sent < h.tx.len())
+        h.poll_events.clear()
+        let wait_r = try std.sys.Poll.wait(mut h.poller, mut h.poll_events, .Some(ms.to_u64() * 1_000_000u64))
+        match wait_r {
+            .Ok(_) => {},
+            .Err(err) => {
+                if !err.is_interrupted() { fail err }
+            },
+        }
+        now = host_now_ms()
+    }
+}
+
+/// Port of enet_host_flush (protocol.c).
+pub fn Host.flush(mut h: Host) needs { std.sys.Net, std.sys.Clock } {
+    if send_tx(mut h) {
+        h.engine.flush(host_now_ms(), mut h.tx)
+        let _ = send_tx(mut h)
+    }
+}
+
+pub fn Host.disconnect(mut h: Host, peer: PeerId, data: u32)
+    needs { std.sys.Net, std.sys.Clock }
+    fails { Error }
+{
+    let _ = send_tx(mut h)
+    h.engine.disconnect(host_now_ms(), peer, data, mut h.tx)?
+    let _ = send_tx(mut h)
+}
+
+pub fn Host.disconnect_later(mut h: Host, peer: PeerId, data: u32)
+    needs { std.sys.Net, std.sys.Clock }
+    fails { Error }
+{
+    let _ = send_tx(mut h)
+    h.engine.disconnect_later(host_now_ms(), peer, data, mut h.tx)?
+    let _ = send_tx(mut h)
+}
+
+pub fn Host.disconnect_now(mut h: Host, peer: PeerId, data: u32)
+    needs { std.sys.Net, std.sys.Clock }
+    fails { Error }
+{
+    let _ = send_tx(mut h)
+    h.engine.disconnect_now(host_now_ms(), peer, data, mut h.tx)?
+    let _ = send_tx(mut h)
+}
