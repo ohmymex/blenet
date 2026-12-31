@@ -286,9 +286,40 @@ pub fn CommandCursor.next(mut c: CommandCursor, body: [u8]) -> Option<Command> {
     .Some(Command { header, body: decoded.0 })
 }
 
+priv fn body_command_number(body: Body) -> u8 {
+    match body {
+        .Acknowledge { .. } => COMMAND_ACKNOWLEDGE,
+        .Connect(_) => COMMAND_CONNECT,
+        .VerifyConnect(_) => COMMAND_VERIFY_CONNECT,
+        .Disconnect { .. } => COMMAND_DISCONNECT,
+        .Ping => COMMAND_PING,
+        .SendReliable { .. } => COMMAND_SEND_RELIABLE,
+        .SendUnreliable { .. } => COMMAND_SEND_UNRELIABLE,
+        .SendFragment(_) => COMMAND_SEND_FRAGMENT,
+        .SendUnsequenced { .. } => COMMAND_SEND_UNSEQUENCED,
+        .BandwidthLimit { .. } => COMMAND_BANDWIDTH_LIMIT,
+        .ThrottleConfigure { .. } => COMMAND_THROTTLE_CONFIGURE,
+        .SendUnreliableFragment(_) => COMMAND_SEND_UNRELIABLE_FRAGMENT,
+    }
+}
+
+priv fn is_data_command(command: u8) -> bool {
+    command == COMMAND_SEND_RELIABLE ||
+    command == COMMAND_SEND_UNRELIABLE ||
+    command == COMMAND_SEND_FRAGMENT ||
+    command == COMMAND_SEND_UNSEQUENCED ||
+    command == COMMAND_SEND_UNRELIABLE_FRAGMENT
+}
+
 /// Encodes one ENet protocol command and appends payload bytes for data commands.
-pub fn write_command(mut out: std.bytes.Bytes, command: Command, payload: [u8]) {
-    let cmd_byte = command.header.command & COMMAND_MASK
+/// Uses the command number implied by `command.body`, ignoring `command.header.command`.
+/// Fails with `std.Overflow` before writing when a data command payload exceeds 65535 bytes.
+pub fn write_command(mut out: std.bytes.Bytes, command: Command, payload: [u8]) fails { std.Overflow } {
+    let cmd_num = body_command_number(command.body)
+    if is_data_command(cmd_num) && payload.len() > 65535 {
+        fail std.Overflow {}
+    }
+    let cmd_byte = cmd_num
     if command.header.acknowledge {
         cmd_byte |= COMMAND_FLAG_ACKNOWLEDGE
     }

@@ -45,3 +45,34 @@ test "short datagrams are malformed" {
     assert (try read_header([0x00, 0x00, 0x01, 0x02, 0x03], true)).is_err()
     assert (try read_header([0x80, 0x00, 0x00, 0x10, 0x01, 0x02, 0x03], true)).is_err()
 }
+
+test "all 16 session, compressed, and sent_time combinations round trip with and without checksum" {
+    let buf = std.bytes.Bytes.with_capacity(16)
+    for session in 0u8..4 {
+        for comp_i in 0u8..2 {
+            let compressed = comp_i == 1
+            for sent_i in 0u8..2 {
+                let sent_time: Option<u16> = if sent_i == 1 { .Some(0xBEEF) } else { .None }
+                let hdr = Header { peer_id: 0x02A5, session, compressed, sent_time }
+                for crc_i in 0u8..2 {
+                    let has_checksum = crc_i == 1
+                    buf.clear()
+                    write_header(mut buf, hdr)
+                    let want_offset: u64 = if sent_time is .Some(_) { 4 } else { 2 }
+                    if has_checksum {
+                        buf.push_u32_be(0x12345678)
+                    }
+                    let dec = read_header(buf, has_checksum)?
+                    assert dec.header == hdr
+                    if has_checksum {
+                        assert dec.checksum == .Some(0x12345678)
+                        assert dec.body_offset == want_offset + 4
+                    } else {
+                        assert dec.checksum.is_none()
+                        assert dec.body_offset == want_offset
+                    }
+                }
+            }
+        }
+    }
+}

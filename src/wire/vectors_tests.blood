@@ -26,7 +26,7 @@ priv fn payload_span(body: Body) -> Option<Span> {
     }
 }
 
-priv fn check_round_trip_mode(mode: str, has_checksum: bool) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+priv fn check_round_trip_mode(mode: str, has_checksum: bool) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
     let scenarios: Vec<str> = [
         "handshake",
         "reliable_small",
@@ -55,7 +55,7 @@ priv fn check_round_trip_mode(mode: str, has_checksum: bool) -> u64 needs { std.
                     .Some(sp) => body[sp.offset..sp.offset + sp.len],
                     .None => [],
                 }
-                write_command(mut out, cmd, payload)
+                write_command(mut out, cmd, payload)?
             }
             assert c.stop_reason() is .End
             assert out.len() == dg.len()
