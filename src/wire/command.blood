@@ -1,0 +1,380 @@
+namespace blenet.wire
+
+/// Port of ENetProtocolCommandHeader (protocol.h).
+@derive(Copy, Eq, Show)
+pub struct CommandHeader {
+    pub command: u8
+    pub acknowledge: bool
+    pub unsequenced: bool
+    pub channel_id: u8
+    pub reliable_sequence_number: u16
+}
+
+/// Byte span relative to the datagram body slice passed to CommandCursor.
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub offset: u64
+    pub len: u64
+}
+
+/// Port of ENetProtocolSendFragment (protocol.h).
+@derive(Copy, Eq, Show)
+pub struct Fragment {
+    pub start_sequence_number: u16
+    pub fragment_count: u32
+    pub fragment_number: u32
+    pub total_length: u32
+    pub fragment_offset: u32
+    pub payload: Span
+}
+
+/// Port of ENetProtocolConnect and ENetProtocolVerifyConnect (protocol.h).
+@derive(Copy, Eq, Show)
+pub struct Connect {
+    pub outgoing_peer_id: u16
+    pub incoming_session_id: u8
+    pub outgoing_session_id: u8
+    pub mtu: u32
+    pub window_size: u32
+    pub channel_count: u32
+    pub incoming_bandwidth: u32
+    pub outgoing_bandwidth: u32
+    pub packet_throttle_interval: u32
+    pub packet_throttle_acceleration: u32
+    pub packet_throttle_deceleration: u32
+    pub connect_id: u32
+    pub data: u32
+}
+
+/// Decoded command body for all 12 ENet protocol commands (protocol.h).
+@derive(Copy, Eq, Show)
+pub enum Body {
+    Acknowledge { received_reliable_sequence_number: u16, received_sent_time: u16 }
+    Connect(Connect)
+    VerifyConnect(Connect)
+    Disconnect { data: u32 }
+    Ping
+    SendReliable { payload: Span }
+    SendUnreliable { unreliable_sequence_number: u16, payload: Span }
+    SendFragment(Fragment)
+    SendUnsequenced { unsequenced_group: u16, payload: Span }
+    BandwidthLimit { incoming_bandwidth: u32, outgoing_bandwidth: u32 }
+    ThrottleConfigure { interval: u32, acceleration: u32, deceleration: u32 }
+    SendUnreliableFragment(Fragment)
+}
+
+/// Decoded ENet command header and body.
+@derive(Copy, Eq, Show)
+pub struct Command {
+    pub header: CommandHeader
+    pub body: Body
+}
+
+/// Reason CommandCursor stopped iterating over a datagram body.
+@derive(Copy, Eq, Show)
+pub enum StopReason {
+    End
+    Truncated
+    UnknownCommand
+    PayloadOverrun
+}
+
+/// Zero-allocation cursor walking commands in a datagram body.
+@derive(Copy, Eq, Show)
+pub struct CommandCursor {
+    priv pos: u64 = 0
+    priv reason: StopReason = .End
+}
+
+pub fn CommandCursor.new() -> CommandCursor {
+    CommandCursor {}
+}
+
+pub fn CommandCursor.stop_reason(c: CommandCursor) -> StopReason {
+    c.reason
+}
+
+priv fn read_connect_fields(mut r: std.bytes.Reader, has_data: bool) -> Option<Connect> {
+    let outgoing_peer_id = r.u16_be()?
+    let incoming_session_id = r.u8()?
+    let outgoing_session_id = r.u8()?
+    let mtu = r.u32_be()?
+    let window_size = r.u32_be()?
+    let channel_count = r.u32_be()?
+    let incoming_bandwidth = r.u32_be()?
+    let outgoing_bandwidth = r.u32_be()?
+    let packet_throttle_interval = r.u32_be()?
+    let packet_throttle_acceleration = r.u32_be()?
+    let packet_throttle_deceleration = r.u32_be()?
+    // Upstream copies connectID as opaque host-order bytes; LE matches x86/arm C peers.
+    let connect_id = r.u32_le()?
+    let data: u32 = if has_data { r.u32_be()? } else { 0 }
+    .Some(Connect {
+        outgoing_peer_id,
+        incoming_session_id,
+        outgoing_session_id,
+        mtu,
+        window_size,
+        channel_count,
+        incoming_bandwidth,
+        outgoing_bandwidth,
+        packet_throttle_interval,
+        packet_throttle_acceleration,
+        packet_throttle_deceleration,
+        connect_id,
+        data,
+    })
+}
+
+priv fn write_connect_fields(mut out: std.bytes.Bytes, f: Connect, has_data: bool) {
+    out.push_u16_be(f.outgoing_peer_id)
+    out.push_byte(f.incoming_session_id)
+    out.push_byte(f.outgoing_session_id)
+    out.push_u32_be(f.mtu)
+    out.push_u32_be(f.window_size)
+    out.push_u32_be(f.channel_count)
+    out.push_u32_be(f.incoming_bandwidth)
+    out.push_u32_be(f.outgoing_bandwidth)
+    out.push_u32_be(f.packet_throttle_interval)
+    out.push_u32_be(f.packet_throttle_acceleration)
+    out.push_u32_be(f.packet_throttle_deceleration)
+    out.push_u32_le(f.connect_id)
+    if has_data {
+        out.push_u32_be(f.data)
+    }
+}
+
+priv fn read_fragment_fields(mut r: std.bytes.Reader, payload_offset: u64, body_len: u64) -> Option<(Fragment, u64)> {
+    let start_sequence_number = r.u16_be()?
+    let len = r.u16_be()?.to_u64()
+    let fragment_count = r.u32_be()?
+    let fragment_number = r.u32_be()?
+    let total_length = r.u32_be()?
+    let fragment_offset = r.u32_be()?
+    if len > body_len - payload_offset { return .None }
+    let frag = Fragment {
+        start_sequence_number,
+        fragment_count,
+        fragment_number,
+        total_length,
+        fragment_offset,
+        payload: Span { offset: payload_offset, len },
+    }
+    .Some((frag, len))
+}
+
+priv fn write_fragment_fields(mut out: std.bytes.Bytes, f: Fragment, payload_len: u16) {
+    out.push_u16_be(f.start_sequence_number)
+    out.push_u16_be(payload_len)
+    out.push_u32_be(f.fragment_count)
+    out.push_u32_be(f.fragment_number)
+    out.push_u32_be(f.total_length)
+    out.push_u32_be(f.fragment_offset)
+}
+
+/// Port of the command parse loop in enet_protocol_handle_incoming_commands (protocol.c).
+pub fn CommandCursor.next(mut c: CommandCursor, body: [u8]) -> Option<Command> {
+    if !(c.reason is .End) { return .None }
+    if c.pos >= body.len() {
+        c.reason = .End
+        return .None
+    }
+    let rem = body.len() - c.pos
+    if rem < 4 {
+        c.reason = .Truncated
+        return .None
+    }
+
+    let r = std.bytes.Reader.new(body)
+    let _ = r.seek(c.pos)
+    let .Some(cmd_byte) = r.u8() else { c.reason = .Truncated; return .None }
+    let .Some(channel_id) = r.u8() else { c.reason = .Truncated; return .None }
+    let .Some(reliable_sequence_number) = r.u16_be() else { c.reason = .Truncated; return .None }
+
+    let command = cmd_byte & COMMAND_MASK
+    let size = command_size(command)
+    if size == 0 {
+        c.reason = .UnknownCommand
+        return .None
+    }
+    if rem < size {
+        c.reason = .Truncated
+        return .None
+    }
+
+    let header = CommandHeader {
+        command,
+        acknowledge: (cmd_byte & COMMAND_FLAG_ACKNOWLEDGE) != 0,
+        unsequenced: (cmd_byte & COMMAND_FLAG_UNSEQUENCED) != 0,
+        channel_id,
+        reliable_sequence_number,
+    }
+    let payload_offset = c.pos + size
+    let body_len = body.len()
+
+    let decoded: (Body, u64) = match command {
+        COMMAND_ACKNOWLEDGE => {
+            let .Some(received_reliable_sequence_number) = r.u16_be() else { c.reason = .Truncated; return .None }
+            let .Some(received_sent_time) = r.u16_be() else { c.reason = .Truncated; return .None }
+            (.Acknowledge { received_reliable_sequence_number, received_sent_time }, 0)
+        },
+        COMMAND_CONNECT => {
+            let .Some(cf) = read_connect_fields(mut r, true) else { c.reason = .Truncated; return .None }
+            (.Connect(cf), 0)
+        },
+        COMMAND_VERIFY_CONNECT => {
+            let .Some(vf) = read_connect_fields(mut r, false) else { c.reason = .Truncated; return .None }
+            (.VerifyConnect(vf), 0)
+        },
+        COMMAND_DISCONNECT => {
+            let .Some(data) = r.u32_be() else { c.reason = .Truncated; return .None }
+            (.Disconnect { data }, 0)
+        },
+        COMMAND_PING => (.Ping, 0),
+        COMMAND_SEND_RELIABLE => {
+            let .Some(raw_len) = r.u16_be() else { c.reason = .Truncated; return .None }
+            let len = raw_len.to_u64()
+            if len > body_len - payload_offset { c.reason = .PayloadOverrun; return .None }
+            (.SendReliable { payload: Span { offset: payload_offset, len } }, len)
+        },
+        COMMAND_SEND_UNRELIABLE => {
+            let .Some(unreliable_sequence_number) = r.u16_be() else { c.reason = .Truncated; return .None }
+            let .Some(raw_len) = r.u16_be() else { c.reason = .Truncated; return .None }
+            let len = raw_len.to_u64()
+            if len > body_len - payload_offset { c.reason = .PayloadOverrun; return .None }
+            (.SendUnreliable { unreliable_sequence_number, payload: Span { offset: payload_offset, len } }, len)
+        },
+        COMMAND_SEND_FRAGMENT => {
+            let .Some((frag, len)) = read_fragment_fields(mut r, payload_offset, body_len) else {
+                c.reason = .PayloadOverrun
+                return .None
+            }
+            (.SendFragment(frag), len)
+        },
+        COMMAND_SEND_UNSEQUENCED => {
+            let .Some(unsequenced_group) = r.u16_be() else { c.reason = .Truncated; return .None }
+            let .Some(raw_len) = r.u16_be() else { c.reason = .Truncated; return .None }
+            let len = raw_len.to_u64()
+            if len > body_len - payload_offset { c.reason = .PayloadOverrun; return .None }
+            (.SendUnsequenced { unsequenced_group, payload: Span { offset: payload_offset, len } }, len)
+        },
+        COMMAND_BANDWIDTH_LIMIT => {
+            let .Some(incoming_bandwidth) = r.u32_be() else { c.reason = .Truncated; return .None }
+            let .Some(outgoing_bandwidth) = r.u32_be() else { c.reason = .Truncated; return .None }
+            (.BandwidthLimit { incoming_bandwidth, outgoing_bandwidth }, 0)
+        },
+        COMMAND_THROTTLE_CONFIGURE => {
+            let .Some(interval) = r.u32_be() else { c.reason = .Truncated; return .None }
+            let .Some(acceleration) = r.u32_be() else { c.reason = .Truncated; return .None }
+            let .Some(deceleration) = r.u32_be() else { c.reason = .Truncated; return .None }
+            (.ThrottleConfigure { interval, acceleration, deceleration }, 0)
+        },
+        COMMAND_SEND_UNRELIABLE_FRAGMENT => {
+            let .Some((frag, len)) = read_fragment_fields(mut r, payload_offset, body_len) else {
+                c.reason = .PayloadOverrun
+                return .None
+            }
+            (.SendUnreliableFragment(frag), len)
+        },
+        _ => {
+            c.reason = .UnknownCommand
+            return .None
+        },
+    }
+
+    c.pos = payload_offset + decoded.1
+    .Some(Command { header, body: decoded.0 })
+}
+
+priv fn body_command_number(body: Body) -> u8 {
+    match body {
+        .Acknowledge { .. } => COMMAND_ACKNOWLEDGE,
+        .Connect(_) => COMMAND_CONNECT,
+        .VerifyConnect(_) => COMMAND_VERIFY_CONNECT,
+        .Disconnect { .. } => COMMAND_DISCONNECT,
+        .Ping => COMMAND_PING,
+        .SendReliable { .. } => COMMAND_SEND_RELIABLE,
+        .SendUnreliable { .. } => COMMAND_SEND_UNRELIABLE,
+        .SendFragment(_) => COMMAND_SEND_FRAGMENT,
+        .SendUnsequenced { .. } => COMMAND_SEND_UNSEQUENCED,
+        .BandwidthLimit { .. } => COMMAND_BANDWIDTH_LIMIT,
+        .ThrottleConfigure { .. } => COMMAND_THROTTLE_CONFIGURE,
+        .SendUnreliableFragment(_) => COMMAND_SEND_UNRELIABLE_FRAGMENT,
+    }
+}
+
+priv fn is_data_command(command: u8) -> bool {
+    command == COMMAND_SEND_RELIABLE ||
+    command == COMMAND_SEND_UNRELIABLE ||
+    command == COMMAND_SEND_FRAGMENT ||
+    command == COMMAND_SEND_UNSEQUENCED ||
+    command == COMMAND_SEND_UNRELIABLE_FRAGMENT
+}
+
+/// Encodes one ENet protocol command and appends payload bytes for data commands.
+/// Uses the command number implied by `command.body`, ignoring `command.header.command`.
+/// Fails with `std.Overflow` before writing when a data command payload exceeds 65535 bytes.
+pub fn write_command(mut out: std.bytes.Bytes, command: Command, payload: [u8]) fails { std.Overflow } {
+    let cmd_num = body_command_number(command.body)
+    if is_data_command(cmd_num) && payload.len() > 65535 {
+        fail std.Overflow {}
+    }
+    let cmd_byte = cmd_num
+    if command.header.acknowledge {
+        cmd_byte |= COMMAND_FLAG_ACKNOWLEDGE
+    }
+    if command.header.unsequenced {
+        cmd_byte |= COMMAND_FLAG_UNSEQUENCED
+    }
+    out.push_byte(cmd_byte)
+    out.push_byte(command.header.channel_id)
+    out.push_u16_be(command.header.reliable_sequence_number)
+
+    match command.body {
+        .Acknowledge { received_reliable_sequence_number, received_sent_time } => {
+            out.push_u16_be(received_reliable_sequence_number)
+            out.push_u16_be(received_sent_time)
+        },
+        .Connect(cf) => {
+            write_connect_fields(mut out, cf, true)
+        },
+        .VerifyConnect(vf) => {
+            write_connect_fields(mut out, vf, false)
+        },
+        .Disconnect { data } => {
+            out.push_u32_be(data)
+        },
+        .Ping => {},
+        .SendReliable { .. } => {
+            out.push_u16_be(payload.len().to_u16())
+            out.push_bytes(payload)
+        },
+        .SendUnreliable { unreliable_sequence_number, .. } => {
+            out.push_u16_be(unreliable_sequence_number)
+            out.push_u16_be(payload.len().to_u16())
+            out.push_bytes(payload)
+        },
+        .SendFragment(frag) => {
+            write_fragment_fields(mut out, frag, payload.len().to_u16())
+            out.push_bytes(payload)
+        },
+        .SendUnsequenced { unsequenced_group, .. } => {
+            out.push_u16_be(unsequenced_group)
+            out.push_u16_be(payload.len().to_u16())
+            out.push_bytes(payload)
+        },
+        .BandwidthLimit { incoming_bandwidth, outgoing_bandwidth } => {
+            out.push_u32_be(incoming_bandwidth)
+            out.push_u32_be(outgoing_bandwidth)
+        },
+        .ThrottleConfigure { interval, acceleration, deceleration } => {
+            out.push_u32_be(interval)
+            out.push_u32_be(acceleration)
+            out.push_u32_be(deceleration)
+        },
+        .SendUnreliableFragment(frag) => {
+            write_fragment_fields(mut out, frag, payload.len().to_u16())
+            out.push_bytes(payload)
+        },
+    }
+}

@@ -1,0 +1,78 @@
+namespace blenet.wire
+
+test "command sizes match upstream commandSizes" {
+    let want: Vec<u64> = [0, 8, 48, 44, 8, 4, 6, 8, 24, 8, 12, 16, 24]
+    for i in 0..13 {
+        assert command_size(i.to_u8()) == want[i]
+    }
+    assert command_size(13) == 0
+    assert command_size(15) == 0
+}
+
+test "connect header packs unassigned peer id with sent time" {
+    let out = std.bytes.Bytes.new()
+    write_header(mut out, Header { peer_id: 0x0FFF, session: 0, compressed: false, sent_time: .Some(0x1234) })
+    assert out.into_vec() == [0x8F, 0xFF, 0x12, 0x34]
+}
+
+test "session and compressed bits round trip" {
+    let d = read_header([0x60, 0x05, 0xAA], false)?
+    assert d.header.peer_id == 5
+    assert d.header.session == 2
+    assert d.header.compressed
+    assert d.header.sent_time.is_none()
+    assert d.body_offset == 2
+}
+
+test "checksum slot follows the sent time" {
+    let d = read_header([0x80, 0x00, 0x00, 0x10, 0xCB, 0xF4, 0x39, 0x26], true)?
+    assert d.checksum == .Some(0xCBF43926)
+    assert d.body_offset == 8
+}
+
+test "checksum slot without sent time starts at offset 2" {
+    let d = read_header([0x00, 0x07, 0xDE, 0xAD, 0xBE, 0xEF, 0x05], true)?
+    assert d.header.peer_id == 7
+    assert d.header.sent_time.is_none()
+    assert d.checksum == .Some(0xDEADBEEF)
+    assert d.body_offset == 6
+}
+
+test "short datagrams are malformed" {
+    assert (try read_header([], false)).is_err()
+    assert (try read_header([0x80], false)).is_err()
+    assert (try read_header([0x80, 0x00, 0x01], false)).is_err()
+    assert (try read_header([0x00, 0x00, 0x01, 0x02, 0x03], true)).is_err()
+    assert (try read_header([0x80, 0x00, 0x00, 0x10, 0x01, 0x02, 0x03], true)).is_err()
+}
+
+test "all 16 session, compressed, and sent_time combinations round trip with and without checksum" {
+    let buf = std.bytes.Bytes.with_capacity(16)
+    for session in 0u8..4 {
+        for comp_i in 0u8..2 {
+            let compressed = comp_i == 1
+            for sent_i in 0u8..2 {
+                let sent_time: Option<u16> = if sent_i == 1 { .Some(0xBEEF) } else { .None }
+                let hdr = Header { peer_id: 0x02A5, session, compressed, sent_time }
+                for crc_i in 0u8..2 {
+                    let has_checksum = crc_i == 1
+                    buf.clear()
+                    write_header(mut buf, hdr)
+                    let want_offset: u64 = if sent_time is .Some(_) { 4 } else { 2 }
+                    if has_checksum {
+                        buf.push_u32_be(0x12345678)
+                    }
+                    let dec = read_header(buf, has_checksum)?
+                    assert dec.header == hdr
+                    if has_checksum {
+                        assert dec.checksum == .Some(0x12345678)
+                        assert dec.body_offset == want_offset + 4
+                    } else {
+                        assert dec.checksum.is_none()
+                        assert dec.body_offset == want_offset
+                    }
+                }
+            }
+        }
+    }
+}
