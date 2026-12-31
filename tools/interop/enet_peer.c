@@ -124,7 +124,7 @@ static int send_messages(ENetPeer *peer, unsigned burst) {
 }
 
 typedef struct {
-    int small, big, unreliable, unsequenced;
+    int small_ok, big, unreliable, unsequenced;
     unsigned total, received, next[2], duplicates;
     int bad;
     enet_uint8 *seen;
@@ -158,11 +158,11 @@ static void record_echo(Echoes *e, unsigned channel, const ENetPacket *p) {
     printf("echo ch=%u len=%zu\n", channel, p->dataLength);
     if (!channel && p->flags == ENET_PACKET_FLAG_RELIABLE && p->dataLength == 13 &&
         !memcmp(p->data, "hello, blenet", 13)) {
-        if (e->small) e->bad = 1;
-        e->small = 1;
+        if (e->small_ok) e->bad = 1;
+        e->small_ok = 1;
     } else if (!channel && p->flags == ENET_PACKET_FLAG_RELIABLE && p->dataLength == sizeof big &&
                !memcmp(p->data, big, sizeof big)) {
-        if (!e->small || e->big) e->bad = 1;
+        if (!e->small_ok || e->big) e->bad = 1;
         e->big = 1;
     } else if (channel == 1 && !p->flags && p->dataLength == 10 && !memcmp(p->data, "unreliable", 10)) {
         e->unreliable = 1;
@@ -187,7 +187,7 @@ static int next_event(ENetHost *host, ENetEvent *event, unsigned start, unsigned
 }
 
 static int complete(const Echoes *e) {
-    return e->small && e->big && e->received == e->total;
+    return e->small_ok && e->big && e->received == e->total;
 }
 
 static int exchange(ENetPeer *peer, const Options *o, Echoes *e) {
@@ -257,7 +257,7 @@ static int run_client(ENetHost *host, ENetAddress *address, const Options *o) {
     free(e.seen);
     printf("burst=%u/%u order=%s dup=%u\n", e.received, e.total, e.bad ? "bad" : "ok", e.duplicates);
     printf("small=%d big=%d unreliable=%d unsequenced=%d disconnected=%d\n",
-           e.small, e.big, e.unreliable, e.unsequenced, disconnected);
+           e.small_ok, e.big, e.unreliable, e.unsequenced, disconnected);
     return complete(&e) && !e.bad && !e.duplicates && disconnected ? 0 : 1;
 }
 
