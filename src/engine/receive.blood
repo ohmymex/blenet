@@ -128,6 +128,14 @@ priv fn process_incoming_body(
                 let .Some(slot) = slot_opt else { break }
                 handle_ping(mut e, slot, cmd)
             },
+            .BandwidthLimit { .. } => {
+                let .Some(slot) = slot_opt else { break }
+                handle_bandwidth_limit(mut e, slot, cmd)
+            },
+            .ThrottleConfigure { .. } => {
+                let .Some(slot) = slot_opt else { break }
+                handle_throttle_configure(mut e, slot, cmd)
+            },
             _ => Handled.Stop,
         }
         if handled is .Stop { break }

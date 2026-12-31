@@ -1,0 +1,303 @@
+namespace blenet
+
+priv struct BwRecord {
+    at_ms: u32
+    from: u64
+    bytes: Vec<u8>
+}
+
+priv struct BwNode {
+    engine: Engine
+    addr: std.sys.SocketAddr
+}
+
+// Engines on a fault-free 1 ms link. Each step ticks every node, delivers what is due, then ticks
+// again, so a reply goes out in the same millisecond its trigger arrived.
+priv struct BwNet {
+    nodes: Vec<BwNode>
+    link: FaultLink
+    now: u32
+    tx: TxQueue
+    log: Vec<BwRecord>
+}
+
+priv fn bw_net_new(start_ms: u32) -> BwNet {
+    BwNet { nodes: [], link: fault_link_new(1, Faults {}), now: start_ms, tx: TxQueue.new(), log: [] }
+}
+
+priv fn bw_net_add(mut net: BwNet, config: Config) -> u64 fails { Error } {
+    let index = net.nodes.len()
+    let engine = Engine.new(config)?
+    net.nodes.push(BwNode { engine: move engine, addr: fixture_addr(40000 + index.to_u16()) })
+    index
+}
+
+priv fn bw_net_send(mut net: BwNet, from: u64) {
+    for i in 0..net.tx.len() {
+        let remote = net.tx.remote(i)
+        let bytes = net.tx.datagram(i).to_vec()
+        for to in 0..net.nodes.len() {
+            if net.nodes[to].addr == remote { fault_link_push(mut net.link, net.now, from, to, bytes) }
+        }
+        net.log.push(BwRecord { at_ms: net.now, from, bytes: move bytes })
+    }
+    net.tx.clear()
+}
+
+priv fn bw_net_step(mut net: BwNet) {
+    for n in 0..net.nodes.len() {
+        while net.nodes[n].engine.poll_event() is .Some(_) {}
+        net.nodes[n].engine.tick(net.now, mut net.tx)
+        bw_net_send(mut net, n)
+    }
+    while fault_link_pop_due(mut net.link, net.now) is .Some(packet) {
+        let remote = net.nodes[packet.from].addr
+        net.nodes[packet.to].engine.receive(net.now, remote, packet.bytes)
+    }
+    for n in 0..net.nodes.len() {
+        net.nodes[n].engine.tick(net.now, mut net.tx)
+        bw_net_send(mut net, n)
+    }
+}
+
+priv fn bw_net_run_until(mut net: BwNet, until_ms: u32) {
+    let steps: u64 = 0
+    while time_less_equal(net.now, until_ms) {
+        steps += 1
+        assert steps <= 100000
+        bw_net_step(mut net)
+        let next = fault_link_next_arrival(net.link)
+        for n in 0..net.nodes.len() {
+            let .Some(due) = net.nodes[n].engine.next_deadline(net.now) else { continue }
+            if next is .Some(current) && !time_less(due, current) { continue }
+            next = .Some(due)
+        }
+        let .Some(at) = next else { return }
+        net.now = if time_greater(at, net.now) { at } else { net.now.wrapping_add(1) }
+    }
+}
+
+priv fn bw_times_of(net: BwNet, from: u64, command: u8) -> Vec<u32> {
+    let times: Vec<u32> = []
+    for r in net.log {
+        if r.from != from { continue }
+        let d = fixture_decode(r.bytes, false)
+        for c in d.commands {
+            if c.header.command == command {
+                times.push(r.at_ms)
+                break
+            }
+        }
+    }
+    times
+}
+
+priv fn first_time_of(net: BwNet, from: u64, command: u8) -> Option<u32> {
+    bw_times_of(net, from, command).get_cloned(0)
+}
+
+priv fn bandwidth_limit_command(seq: u16, incoming: u32, outgoing: u32) -> blenet.wire.Command {
+    blenet.wire.Command {
+        header: blenet.wire.CommandHeader {
+            command: blenet.wire.COMMAND_BANDWIDTH_LIMIT,
+            acknowledge: true,
+            unsequenced: false,
+            channel_id: blenet.wire.SYSTEM_CHANNEL,
+            reliable_sequence_number: seq,
+        },
+        body: .BandwidthLimit { incoming_bandwidth: incoming, outgoing_bandwidth: outgoing },
+    }
+}
+
+test "both sides send BANDWIDTH_LIMIT one second after connecting" {
+    let net = bw_net_new(1000)
+    let server = bw_net_add(mut net, Config { peer_count: 4, instance_tag: 1 })?
+    let client = bw_net_add(mut net, Config { peer_count: 1, instance_tag: 2 })?
+    let server_addr = net.nodes[server].addr
+    let id = net.nodes[client].engine.connect(net.now, server_addr, 2, 0, 0x5EED)?
+    bw_net_run_until(mut net, 2500)
+    assert first_time_of(net, server, blenet.wire.COMMAND_BANDWIDTH_LIMIT) == .Some(2000)
+    assert first_time_of(net, client, blenet.wire.COMMAND_BANDWIDTH_LIMIT) == .Some(2000)
+    // One copy each: the receiver handled and acknowledged it, so nothing was retransmitted.
+    assert bw_times_of(net, server, blenet.wire.COMMAND_BANDWIDTH_LIMIT).len() == 1
+    assert bw_times_of(net, client, blenet.wire.COMMAND_BANDWIDTH_LIMIT).len() == 1
+    assert net.nodes[client].engine.peer_info(id)?.state == .Connected
+    assert net.nodes[client].engine.peers[0].window_size == 65536
+}
+
+test "host throttle splits outgoing bandwidth by data total" {
+    let e = Engine.new(Config { peer_count: 2, instance_tag: 1, outgoing_bandwidth: 10000 })?
+    let _ = fixture_connect(mut e, 0, fixture_addr(9000), 1, 0)
+    let _ = fixture_connect(mut e, 1, fixture_addr(9001), 1, 0)
+    e.peers[0].outgoing_data_total = 8000
+    e.peers[1].outgoing_data_total = 12000
+    e.bandwidth_throttle_epoch = 4000
+    bandwidth_throttle(mut e, 5000)
+    assert e.peers[0].packet_throttle_limit == 16
+    assert e.peers[1].packet_throttle == 16
+    assert e.peers[0].outgoing_data_total == 0
+}
+
+test "phase one fixes peers that limit themselves" {
+    let e = Engine.new(Config { peer_count: 2, instance_tag: 1, outgoing_bandwidth: 10000 })?
+    e.peers[0].incoming_bandwidth = 3000
+    let _ = fixture_connect(mut e, 0, fixture_addr(9000), 1, 0)
+    let _ = fixture_connect(mut e, 1, fixture_addr(9001), 1, 0)
+    assert e.bandwidth_limited_peers == 1
+    e.peers[0].outgoing_data_total = 8000
+    e.peers[1].outgoing_data_total = 12000
+    e.bandwidth_throttle_epoch = 4000
+    bandwidth_throttle(mut e, 5000)
+    assert e.peers[0].packet_throttle_limit == 12
+    assert e.peers[1].packet_throttle_limit == 13
+    assert e.peers[0].outgoing_bandwidth_throttle_epoch == 5000
+    assert e.peers[1].outgoing_bandwidth_throttle_epoch == 0
+}
+
+test "phase three splits incoming bandwidth" {
+    let e = Engine.new(Config { peer_count: 3, instance_tag: 1, incoming_bandwidth: 30000 })?
+    e.peers[0].outgoing_bandwidth = 5000
+    e.peers[1].outgoing_bandwidth = 40000
+    let _ = fixture_connect(mut e, 0, fixture_addr(9000), 1, 0)
+    let _ = fixture_connect(mut e, 1, fixture_addr(9001), 1, 0)
+    e.recalculate_bandwidth_limits = true
+    e.bandwidth_throttle_epoch = 4000
+    bandwidth_throttle(mut e, 5000)
+    assert !e.recalculate_bandwidth_limits
+    let b = queued_commands(e, 0)
+    let c = queued_commands(e, 1)
+    assert b.len() == 1 && c.len() == 1
+    assert b[0].command.header.channel_id == 0xFF && b[0].command.header.acknowledge
+    assert b[0].command.body == .BandwidthLimit { incoming_bandwidth: 5000, outgoing_bandwidth: 0 }
+    assert c[0].command.body == .BandwidthLimit { incoming_bandwidth: 25000, outgoing_bandwidth: 0 }
+    assert queued_commands(e, 2).is_empty()
+}
+
+test "a C peer's BANDWIDTH_LIMIT updates window and limited count" {
+    let e = Engine.new(Config { peer_count: 1, instance_tag: 1 })?
+    let _ = fixture_connect(mut e, 0, fixture_addr(9000), 1, 0)
+    let limited = bandwidth_limit_command(1, 100000, 0)
+    e.receive(2000, fixture_addr(9000), fixture_datagram(0, 0, .Some(2000), [limited], [[]]))
+    assert e.peers[0].incoming_bandwidth == 100000
+    assert e.bandwidth_limited_peers == 1
+    assert e.peers[0].window_size == 4096
+    assert e.peers[0].acknowledgements.len() == 1
+
+    let unlimited = bandwidth_limit_command(2, 0, 7000)
+    e.receive(2001, fixture_addr(9000), fixture_datagram(0, 0, .Some(2001), [unlimited], [[]]))
+    assert e.peers[0].incoming_bandwidth == 0
+    assert e.peers[0].outgoing_bandwidth == 7000
+    assert e.bandwidth_limited_peers == 0
+    assert e.peers[0].window_size == 65536
+
+    // With both sides limited the smaller one sets the window.
+    let host = Engine.new(Config { peer_count: 1, instance_tag: 1, outgoing_bandwidth: 131072 })?
+    let _ = fixture_connect(mut host, 0, fixture_addr(9000), 1, 0)
+    let fast = bandwidth_limit_command(1, 1000000, 0)
+    host.receive(2000, fixture_addr(9000), fixture_datagram(0, 0, .Some(2000), [fast], [[]]))
+    assert host.peers[0].window_size == 8192
+}
+
+test "BANDWIDTH_LIMIT before connected stops the datagram" {
+    let e = Engine.new(Config { peer_count: 1, instance_tag: 1 })?
+    let _ = fixture_connect(mut e, 0, fixture_addr(9000), 1, 0)
+    change_state(mut e, 0, .Connecting)
+    let commands: Vec<blenet.wire.Command> = [bandwidth_limit_command(1, 100000, 0), ping_command(2)]
+    let dg = fixture_datagram(0, 0, .Some(2000), commands, [[], []])
+    e.receive(2000, fixture_addr(9000), dg)
+    assert e.peers[0].incoming_bandwidth == 0
+    assert e.peers[0].acknowledgements.is_empty()
+    assert handle_bandwidth_limit(mut e, 0, bandwidth_limit_command(1, 100000, 0)) == .Stop
+
+    change_state(mut e, 0, .DisconnectLater)
+    e.receive(2001, fixture_addr(9000), dg)
+    assert e.peers[0].incoming_bandwidth == 100000
+    assert e.peers[0].acknowledgements.len() == 2
+}
+
+test "bandwidth_limit triggers a new split" {
+    let e = Engine.new(Config { peer_count: 3, instance_tag: 1 })?
+    e.peers[0].outgoing_bandwidth = 40000
+    e.peers[1].outgoing_bandwidth = 10000
+    let _ = fixture_connect(mut e, 0, fixture_addr(9000), 1, 0)
+    let _ = fixture_connect(mut e, 1, fixture_addr(9001), 1, 0)
+    bandwidth_throttle(mut e, 1000)
+    assert queued_commands(e, 0).is_empty() && queued_commands(e, 1).is_empty()
+
+    e.bandwidth_limit(50000, 0)
+    assert e.incoming_bandwidth == 50000 && e.outgoing_bandwidth == 0
+    assert e.recalculate_bandwidth_limits
+    bandwidth_throttle(mut e, 2000)
+    let a = queued_commands(e, 0)
+    let b = queued_commands(e, 1)
+    assert a.len() == 1 && b.len() == 1
+    assert a[0].command.body == .BandwidthLimit { incoming_bandwidth: 40000, outgoing_bandwidth: 0 }
+    assert b[0].command.body == .BandwidthLimit { incoming_bandwidth: 10000, outgoing_bandwidth: 0 }
+    assert queued_commands(e, 2).is_empty()
+
+    bandwidth_throttle(mut e, 3000)
+    assert queued_commands(e, 0).len() == 1
+}
+
+test "bandwidth products wrap like u32" {
+    // 0xFFFFFFFF * 1000 wraps to 4294966296, so the per-second budget is 4294966, not 0xFFFFFFFF.
+    let host = Engine.new(Config { peer_count: 1, instance_tag: 1, outgoing_bandwidth: 0xFFFFFFFF })?
+    let _ = fixture_connect(mut host, 0, fixture_addr(9000), 1, 0)
+    host.peers[0].outgoing_data_total = 8589932
+    host.bandwidth_throttle_epoch = 4000
+    bandwidth_throttle(mut host, 5000)
+    assert host.peers[0].packet_throttle_limit == 16
+
+    // The same wrap caps a peer that advertises 0xFFFFFFFF incoming bandwidth.
+    let e = Engine.new(Config { peer_count: 1, instance_tag: 1 })?
+    e.peers[0].incoming_bandwidth = 0xFFFFFFFF
+    let _ = fixture_connect(mut e, 0, fixture_addr(9000), 1, 0)
+    e.peers[0].outgoing_data_total = 100000000
+    e.bandwidth_throttle_epoch = 4000
+    bandwidth_throttle(mut e, 5000)
+    assert e.peers[0].packet_throttle_limit == 1
+    assert e.peers[0].packet_throttle == 1
+}
+
+test "throttle_configure is sent and applied" {
+    let a = Engine.new(Config { peer_count: 1, instance_tag: 1 })?
+    let b = Engine.new(Config { peer_count: 1, instance_tag: 2 })?
+    let id = fixture_connect(mut a, 0, fixture_addr(9001), 1, 0)
+    let _ = fixture_connect(mut b, 0, fixture_addr(9000), 1, 0)
+    a.peers[0].last_receive_time = 2000
+    a.throttle_configure(id, 1000, 3, 4)?
+    assert a.peers[0].packet_throttle_interval == 1000
+    assert a.peers[0].packet_throttle_acceleration == 3
+    assert a.peers[0].packet_throttle_deceleration == 4
+    assert (try b.throttle_configure(id, 1, 1, 1)).err() == .Some(Error.WrongHost)
+
+    let tx = TxQueue.new()
+    a.flush(2000, mut tx)
+    assert tx.len() == 1
+    let d = fixture_decode(tx.datagram(0), false)
+    assert d.commands.len() == 1
+    assert d.commands[0].header.channel_id == 0xFF && d.commands[0].header.acknowledge
+    assert d.commands[0].body == .ThrottleConfigure { interval: 1000, acceleration: 3, deceleration: 4 }
+
+    b.receive(2001, fixture_addr(9000), tx.datagram(0))
+    assert b.peers[0].packet_throttle_interval == 1000
+    assert b.peers[0].packet_throttle_acceleration == 3
+    assert b.peers[0].packet_throttle_deceleration == 4
+    assert b.peers[0].acknowledgements.len() == 1
+
+    change_state(mut b, 0, .Connecting)
+    assert handle_throttle_configure(mut b, 0, d.commands[0]) == .Stop
+    b.receive(2002, fixture_addr(9000), tx.datagram(0))
+    assert b.peers[0].acknowledgements.len() == 1
+}
+
+test "next_deadline wakes for the bandwidth epoch" {
+    let e = Engine.new(Config { peer_count: 1, instance_tag: 1 })?
+    let id = fixture_connect(mut e, 0, fixture_addr(9000), 1, 0)
+    e.set_ping_interval(id, 3000)?
+    e.peers[0].last_receive_time = 1000
+    let tx = TxQueue.new()
+    e.tick(1000, mut tx)
+    assert tx.len() == 0 && e.bandwidth_throttle_epoch == 1000
+    assert e.next_deadline(1000) == .Some(2000)
+}

@@ -82,6 +82,10 @@ blenet follows `lsalzman/enet` commit `5aa1b68` (2026-12-21, version 1.3.18 plus
 | `enet_peer_has_outgoing_commands` | `peer.c` | `blenet.peer_has_outgoing_commands` | `src/engine/disconnect.blood` |
 | `enet_peer_disconnect` | `peer.c` | `blenet.peer_disconnect` | `src/engine/disconnect.blood` |
 | `enet_host_bandwidth_throttle` | `host.c` | `blenet.bandwidth_throttle` | `src/engine/bandwidth.blood` |
+| `enet_host_bandwidth_limit` | `host.c` | `blenet.Engine.bandwidth_limit` | `src/engine/bandwidth.blood` |
+| `enet_peer_throttle_configure` | `peer.c` | `blenet.peer_throttle_configure` | `src/engine/bandwidth.blood` |
+| `enet_protocol_handle_bandwidth_limit` | `protocol.c` | `blenet.handle_bandwidth_limit` | `src/engine/bandwidth.blood` |
+| `enet_protocol_handle_throttle_configure` | `protocol.c` | `blenet.handle_throttle_configure` | `src/engine/bandwidth.blood` |
 | `enet_host_service` (send phase) | `protocol.c` | `blenet.Engine.tick` | `src/engine/tick.blood` |
 | `ENetHost` (protocol fields) | `include/enet/enet.h` | `blenet.Engine` | `src/engine/engine.blood` |
 | `packetLoss`, `packetLossVariance`, `packetLossEpoch` | `include/enet/enet.h` | Not ported (non-goal) | |
