@@ -18,24 +18,44 @@ priv fn ms_elapsed(start: u32, now: u32) -> u32 {
     now.wrapping_sub(start)
 }
 
-priv fn resolve_addr(host: str, port: u16) -> std.sys.SocketAddr fails { std.Malformed } {
+// Match enet_address_set_host (unix.c:123): resolve via DNS and pick the first IPv4 address.
+priv fn resolve_addr(host: str, port: u16) -> std.sys.SocketAddr
+    needs { std.sys.Dns }
+    fails { std.Malformed }
+{
     let parsed: Option<std.sys.SocketAddr> = try std.sys.SocketAddr.parse_ip(host, port)
-    if parsed is .Some(addr) { return addr }
-    let list = std.sys.SocketAddr.from_dns([host.clone()], port)?
-    if list.len() == 0 { fail std.Malformed { at: 0 } }
-    list[0]
-}
-
-priv fn big_payload() -> Vec<u8> {
-    let big: Vec<u8> = Vec.with_capacity<u8>(5000)
-    for i in 0..5000 {
-        big.push(((i * 31 + 7) & 0xFF).to_u8())
+    if parsed is .Some(addr) {
+        if addr.is_v4() { return addr }
+        fail std.Malformed { at: 0 }
     }
-    big
+    let resolved: Option<Vec<str>> = try std.sys.Dns.resolve(host)
+    let .Some(ips) = resolved else { fail std.Malformed { at: 0 } }
+    for ip in ips {
+        let candidate: Option<std.sys.SocketAddr> = try std.sys.SocketAddr.parse_ip(ip, port)
+        if candidate is .Some(addr) && addr.is_v4() {
+            return addr
+        }
+    }
+    fail std.Malformed { at: 0 }
 }
 
-priv fn bool_num(b: bool) -> u8 {
-    if b { 1 } else { 0 }
+priv fn next_event(
+    mut host: blenet.Host,
+    start: u32,
+    timeout: u32,
+) -> Option<blenet.Event>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError }
+{
+    loop {
+        let elapsed = ms_elapsed(start, now_ms())
+        if elapsed >= timeout { return .None }
+        let left = timeout - elapsed
+        let wait: u32 = if left < 100 { left } else { 100 }
+        if host.service(wait)? is .Some(ev) {
+            return .Some(move ev)
+        }
+    }
 }
 
 priv fn run_server(o: Options) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
@@ -83,7 +103,108 @@ priv fn run_server(o: Options) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.
     }
 }
 
-priv fn run_client(o: Options) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+priv fn exchange(
+    mut host: blenet.Host,
+    peer: blenet.PeerId,
+    o: Options,
+    mut echoes: Echoes,
+) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio }
+{
+    let small = std.bytes.of_str("hello, blenet")
+    let big = big_payload()
+    let unrel = std.bytes.of_str("unreliable")
+    let unseq = std.bytes.of_str("unsequenced")
+    let send_ok = (try host.send(peer, 0, small, .Reliable)).is_ok()
+        && (try host.send(peer, 0, big, .Reliable)).is_ok()
+        && (try host.send(peer, 1, unrel, .Unreliable { unreliable_fragments: false })).is_ok()
+        && (try host.send(peer, 1, unseq, .Unsequenced { unreliable_fragments: false })).is_ok()
+    if !send_ok {
+        write_err("client: send failed")
+        return false
+    }
+    for i in 0..o.burst {
+        let ch = burst_channel(i)
+        let msg = burst_message(i)
+        if (try host.send(peer, ch, msg, .Reliable)).is_err() {
+            write_err("client: burst send failed at $i")
+            return false
+        }
+    }
+
+    let start = now_ms()
+    let timeout: u32 = match o.wait_ms {
+        .Some(w) => w,
+        .None => 5000,
+    }
+    let draining = false
+    loop {
+        match try next_event(mut host, start, timeout) {
+            .Err(err) => {
+                write_err("client: service failed: ${err.kind.message()}")
+                return false
+            },
+            .Ok(.None) => break,
+            .Ok(.Some(.Disconnected { .. })) => return false,
+            .Ok(.Some(.Received { channel, bytes, delivery, .. })) => {
+                write_line("echo ch=$channel len=${bytes.len()}")
+                echoes.record(channel, bytes, delivery)
+                if !draining && echoes.complete() {
+                    // Allow late unreliable echoes and check for duplicate reliable packets.
+                    draining = true
+                    start = now_ms()
+                    timeout = 200
+                }
+            },
+            .Ok(.Some(_)) => {},
+        }
+    }
+
+    match o.disconnect {
+        .Now => {
+            if (try host.disconnect_now(peer, 0)) is .Err(err) {
+                write_err("client: disconnect_now failed: $err")
+                return false
+            }
+            return true
+        },
+        .Later => {
+            if (try host.disconnect_later(peer, 0)) is .Err(err) {
+                write_err("client: disconnect_later failed: $err")
+                return false
+            }
+        },
+        .Graceful => {
+            if (try host.disconnect(peer, 0)) is .Err(err) {
+                write_err("client: disconnect failed: $err")
+                return false
+            }
+        },
+    }
+
+    let disc_limit: u32 = match o.wait_ms {
+        .Some(w) => w,
+        .None => 3000,
+    }
+    let disc_start = now_ms()
+    loop {
+        match try next_event(mut host, disc_start, disc_limit) {
+            .Err(err) => {
+                write_err("client: service failed: ${err.kind.message()}")
+                return false
+            },
+            .Ok(.None) => return false,
+            .Ok(.Some(.Disconnected { .. })) => return true,
+            .Ok(.Some(.Received { channel, bytes, delivery, .. })) => {
+                write_line("echo ch=$channel len=${bytes.len()}")
+                echoes.record(channel, bytes, delivery)
+            },
+            .Ok(.Some(_)) => {},
+        }
+    }
+}
+
+priv fn run_client(o: Options) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Stdio } {
     let addr_opt: Option<std.sys.SocketAddr> = try resolve_addr(o.host, o.port)
     let .Some(addr) = addr_opt else {
         write_err("client: cannot resolve ${o.host}")
@@ -113,16 +234,16 @@ priv fn run_client(o: Options) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.
 
     let conn_start = now_ms()
     let connected = false
-    while !connected && ms_elapsed(conn_start, now_ms()) < 5000 {
-        let ev_r = try host.service(100)
-        match ev_r {
+    while !connected {
+        match try next_event(mut host, conn_start, 5000) {
             .Err(err) => {
                 write_err("client: service failed: ${err.kind.message()}")
                 return 1u8
             },
+            .Ok(.None) => break,
             .Ok(.Some(.Connected { .. })) => connected = true,
             .Ok(.Some(.Disconnected { .. })) => break,
-            .Ok(_) => {},
+            .Ok(.Some(_)) => {},
         }
     }
     if !connected {
@@ -131,127 +252,11 @@ priv fn run_client(o: Options) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.
     }
     write_line("connected")
 
-    let small = std.bytes.of_str("hello, blenet")
-    let big = big_payload()
-    let unrel = std.bytes.of_str("unreliable")
-    let unseq = std.bytes.of_str("unsequenced")
-    let send_ok = (try host.send(peer, 0, small, .Reliable)).is_ok()
-        && (try host.send(peer, 0, big, .Reliable)).is_ok()
-        && (try host.send(peer, 1, unrel, .Unreliable { unreliable_fragments: false })).is_ok()
-        && (try host.send(peer, 1, unseq, .Unsequenced { unreliable_fragments: false })).is_ok()
-    if !send_ok {
-        write_err("client: send failed")
-        return 1u8
-    }
-    for i in 0..o.burst {
-        let ch = burst_channel(i)
-        let msg = burst_message(i)
-        if (try host.send(peer, ch, msg, .Reliable)).is_err() {
-            write_err("client: burst send failed at $i")
-            return 1u8
-        }
-    }
-
-    let burst = BurstCheck.new(o.burst)
-    let small_ok = false
-    let big_ok = false
-    let unreliable_seen = false
-    let unsequenced_seen = false
-    let wait_limit: u32 = match o.wait_ms {
-        .Some(w) => w,
-        .None => 5000,
-    }
-    let rx_start = now_ms()
-    while ms_elapsed(rx_start, now_ms()) < wait_limit && !(small_ok && big_ok && (o.burst == 0 || burst.complete())) {
-        loop {
-            let ev_r = try host.service(100)
-            match ev_r {
-                .Err(err) => {
-                    write_err("client: service failed: ${err.kind.message()}")
-                    return 1u8
-                },
-                .Ok(.None) => break,
-                .Ok(.Some(.Received { channel, bytes, .. })) => {
-                    write_line("echo ch=$channel len=${bytes.len()}")
-                    if channel == 0 && bytes == small { small_ok = true }
-                    if channel == 0 && bytes == big { big_ok = true }
-                    if channel == 1 && bytes == unrel { unreliable_seen = true }
-                    if channel == 1 && bytes == unseq { unsequenced_seen = true }
-                    if o.burst > 0 { burst.record(channel, bytes) }
-                },
-                .Ok(_) => {},
-            }
-        }
-    }
-
-    let tail_start = now_ms()
-    while ms_elapsed(tail_start, now_ms()) < 200 {
-        loop {
-            let ev_r = try host.service(50)
-            match ev_r {
-                .Err(_) => break,
-                .Ok(.None) => break,
-                .Ok(.Some(.Received { channel, bytes, .. })) => {
-                    write_line("echo ch=$channel len=${bytes.len()}")
-                    if channel == 0 && bytes == small { small_ok = true }
-                    if channel == 0 && bytes == big { big_ok = true }
-                    if channel == 1 && bytes == unrel { unreliable_seen = true }
-                    if channel == 1 && bytes == unseq { unsequenced_seen = true }
-                    if o.burst > 0 { burst.record(channel, bytes) }
-                },
-                .Ok(_) => {},
-            }
-        }
-    }
-
-    let disconnected = false
-    let disc_err = false
-    match o.disconnect {
-        .Graceful => {
-            if (try host.disconnect(peer, 0)) is .Err(err) {
-                write_err("client: disconnect failed: $err")
-                disc_err = true
-            }
-        },
-        .Later => {
-            if (try host.disconnect_later(peer, 0)) is .Err(err) {
-                write_err("client: disconnect_later failed: $err")
-                disc_err = true
-            }
-        },
-        .Now => {
-            if (try host.disconnect_now(peer, 0)) is .Err(err) {
-                write_err("client: disconnect_now failed: $err")
-                disc_err = true
-            } else {
-                disconnected = true
-            }
-        },
-    }
-    if o.disconnect != .Now && !disc_err {
-        let disc_limit: u32 = match o.wait_ms {
-            .Some(w) => w,
-            .None => 3000,
-        }
-        let disc_start = now_ms()
-        while !disconnected && ms_elapsed(disc_start, now_ms()) < disc_limit {
-            let ev_r = try host.service(100)
-            match ev_r {
-                .Err(_) => break,
-                .Ok(.Some(.Disconnected { .. })) => disconnected = true,
-                .Ok(_) => {},
-            }
-        }
-    }
-
-    if o.burst > 0 {
-        write_line(burst.line())
-    }
-    write_line(
-        "small=${bool_num(small_ok)} big=${bool_num(big_ok)} unreliable=${bool_num(unreliable_seen)} unsequenced=${bool_num(unsequenced_seen)} disconnected=${bool_num(disconnected)}"
-    )
-    let ok = small_ok && big_ok && disconnected && (o.burst == 0 || burst.complete())
-    if ok { 0u8 } else { 1u8 }
+    let echoes = Echoes.new(o.burst)
+    let disconnected = exchange(mut host, peer, o, mut echoes)
+    write_line(echoes.burst_line())
+    write_line(echoes.summary_line(disconnected))
+    if echoes.passed(disconnected) { 0u8 } else { 1u8 }
 }
 
 pub fn main() -> u8 {

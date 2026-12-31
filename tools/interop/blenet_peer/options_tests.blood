@@ -4,7 +4,14 @@ test "options follow enet_peer" {
     let o = parse_options(["client", "127.0.0.1", "17300", "--crc", "--burst", "200", "--wait-ms", "35000", "--disconnect", "later"])?
     assert o.role == .Client && o.port == 17300 && o.crc && !o.rc
     assert o.burst == 200 && o.wait_ms == .Some(35000) && o.disconnect == .Later
+    let zero_wait = parse_options(["client", "localhost", "17300", "--wait-ms", "0"])?
+    assert zero_wait.wait_ms == .Some(0) && zero_wait.host == "localhost"
     assert (try parse_options(["server"])).is_err()
+    assert (try parse_options(["server", "0"])).is_err()
+    assert (try parse_options(["server", "17300", "--burst", "1"])).is_err()
+    assert (try parse_options(["server", "17300", "--wait-ms", "100"])).is_err()
+    assert (try parse_options(["server", "17300", "--disconnect", "now"])).is_err()
+    assert (try parse_options(["client", "127.0.0.1", "0"])).is_err()
     assert (try parse_options(["client", "127.0.0.1", "70000"])).is_err()
 }
 
@@ -23,32 +30,123 @@ test "echo keeps the C flag mask" {
     assert packet_flags(.Unreliable { unreliable_fragments: false }) == 0
 }
 
-test "burst check catches loss, duplicates and reordering" {
-    let ok = BurstCheck.new(4)
+priv fn unrel() -> blenet.Delivery {
+    .Unreliable { unreliable_fragments: false }
+}
+
+priv fn unseq() -> blenet.Delivery {
+    .Unsequenced { unreliable_fragments: false }
+}
+
+test "echo tracker rejects wrong flags, wrong order, duplicates and stray packets" {
+    let small = std.bytes.of_str("hello, blenet")
+    let big = big_payload()
+    let u = std.bytes.of_str("unreliable")
+    let s = std.bytes.of_str("unsequenced")
+
+    let ok = Echoes.new(4)
+    ok.record(0, small, .Reliable)
+    ok.record(0, big, .Reliable)
+    ok.record(1, u, unrel())
+    ok.record(1, s, unseq())
     for i in 0..4 {
         let idx = i.to_u32()
-        ok.record(burst_channel(idx), burst_message(idx))
+        ok.record(burst_channel(idx), burst_message(idx), .Reliable)
     }
     assert ok.complete()
-    assert ok.line() == "burst=4/4 order=ok dup=0"
+    assert ok.passed(true)
+    assert ok.burst_line() == "burst=4/4 order=ok dup=0"
+    assert ok.summary_line(true) == "small=1 big=1 unreliable=1 unsequenced=1 disconnected=1"
 
-    let dup = BurstCheck.new(4)
-    dup.record(0, burst_message(0))
-    dup.record(0, burst_message(2))
-    dup.record(0, burst_message(2))
-    assert !dup.complete()
-    assert dup.line() == "burst=2/4 order=ok dup=1"
+    let dup_small = Echoes.new(0)
+    dup_small.record(0, small, .Reliable)
+    dup_small.record(0, small, .Reliable)
+    dup_small.record(0, big, .Reliable)
+    assert dup_small.complete()
+    assert !dup_small.passed(true)
+    assert dup_small.burst_line() == "burst=0/0 order=bad dup=0"
 
-    let reord = BurstCheck.new(4)
-    reord.record(0, burst_message(2))
-    reord.record(0, burst_message(0))
-    assert !reord.complete()
-    assert reord.line() == "burst=2/4 order=bad dup=0"
+    let wrong_small_flag = Echoes.new(0)
+    wrong_small_flag.record(0, small, unrel())
+    wrong_small_flag.record(0, big, .Reliable)
+    assert !wrong_small_flag.passed(true)
 
-    let loss = BurstCheck.new(4)
-    loss.record(0, burst_message(0))
-    loss.record(1, burst_message(1))
-    loss.record(0, burst_message(2))
-    assert !loss.complete()
-    assert loss.line() == "burst=3/4 order=ok dup=0"
+    let wrong_big_flag = Echoes.new(0)
+    wrong_big_flag.record(0, small, .Reliable)
+    wrong_big_flag.record(0, big, unseq())
+    assert !wrong_big_flag.passed(true)
+
+    let big_first = Echoes.new(0)
+    big_first.record(0, big, .Reliable)
+    big_first.record(0, small, .Reliable)
+    assert !big_first.passed(true)
+
+    let dup_big = Echoes.new(0)
+    dup_big.record(0, small, .Reliable)
+    dup_big.record(0, big, .Reliable)
+    dup_big.record(0, big, .Reliable)
+    assert !dup_big.passed(true)
+
+    let wrong_unrel_flag = Echoes.new(0)
+    wrong_unrel_flag.record(0, small, .Reliable)
+    wrong_unrel_flag.record(0, big, .Reliable)
+    wrong_unrel_flag.record(1, u, .Reliable)
+    assert !wrong_unrel_flag.passed(true)
+
+    let wrong_unseq_flag = Echoes.new(0)
+    wrong_unseq_flag.record(0, small, .Reliable)
+    wrong_unseq_flag.record(0, big, .Reliable)
+    wrong_unseq_flag.record(1, s, unrel())
+    assert !wrong_unseq_flag.passed(true)
+
+    let wrong_unrel_frag = Echoes.new(0)
+    wrong_unrel_frag.record(0, small, .Reliable)
+    wrong_unrel_frag.record(0, big, .Reliable)
+    wrong_unrel_frag.record(1, u, .Unreliable { unreliable_fragments: true })
+    assert !wrong_unrel_frag.passed(true)
+
+    let stray = Echoes.new(0)
+    stray.record(0, small, .Reliable)
+    stray.record(0, big, .Reliable)
+    stray.record(0, std.bytes.of_str("extra"), .Reliable)
+    assert !stray.passed(true)
+
+    let burst_before_big = Echoes.new(2)
+    burst_before_big.record(0, small, .Reliable)
+    burst_before_big.record(0, burst_message(0), .Reliable)
+    burst_before_big.record(0, big, .Reliable)
+    burst_before_big.record(1, burst_message(1), .Reliable)
+    assert !burst_before_big.passed(true)
+
+    let dup_burst = Echoes.new(4)
+    dup_burst.record(0, small, .Reliable)
+    dup_burst.record(0, big, .Reliable)
+    dup_burst.record(0, burst_message(0), .Reliable)
+    dup_burst.record(0, burst_message(2), .Reliable)
+    dup_burst.record(0, burst_message(2), .Reliable)
+    assert !dup_burst.passed(true)
+    assert dup_burst.burst_line() == "burst=2/4 order=ok dup=1"
+
+    let bad_burst_flag = Echoes.new(1)
+    bad_burst_flag.record(0, small, .Reliable)
+    bad_burst_flag.record(0, big, .Reliable)
+    bad_burst_flag.record(0, burst_message(0), unrel())
+    assert !bad_burst_flag.passed(true)
+
+    let reord = Echoes.new(4)
+    reord.record(0, small, .Reliable)
+    reord.record(0, big, .Reliable)
+    reord.record(0, burst_message(2), .Reliable)
+    reord.record(0, burst_message(0), .Reliable)
+    assert !reord.passed(true)
+    assert reord.burst_line() == "burst=2/4 order=bad dup=0"
+
+    let loss = Echoes.new(4)
+    loss.record(0, small, .Reliable)
+    loss.record(0, big, .Reliable)
+    loss.record(0, burst_message(0), .Reliable)
+    loss.record(1, burst_message(1), .Reliable)
+    loss.record(0, burst_message(2), .Reliable)
+    assert !loss.passed(true)
+    assert loss.burst_line() == "burst=3/4 order=ok dup=0"
 }
