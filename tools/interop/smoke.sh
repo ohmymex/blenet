@@ -7,9 +7,12 @@ if [ "$#" -ne 1 ]; then
 fi
 
 BIN_DIR="$1"
-PEER="$BIN_DIR/enet_peer"
-if [ ! -x "$PEER" ]; then
-    echo "missing executable: $PEER" >&2
+if [ -x "$BIN_DIR/enet_peer" ]; then
+    PEER="$BIN_DIR/enet_peer"
+elif [ -x "$BIN_DIR/enet_peer.exe" ]; then
+    PEER="$BIN_DIR/enet_peer.exe"
+else
+    echo "missing executable: $BIN_DIR/enet_peer (or .exe)" >&2
     exit 2
 fi
 
