@@ -2,11 +2,12 @@
 set -eu
 
 usage() {
-    echo "usage: $0 BIN_DIR [--faults] [--require-blenet] [--only SUBSTR]" >&2
-    exit 2
+    echo "usage: $0 BIN_DIR [--faults] [--require-blenet] [--only SUBSTR]"
+    exit "$1"
 }
 
-[ "$#" -gt 0 ] || usage
+[ "$#" -gt 0 ] || usage 2 >&2
+case "$1" in -h|--help) usage 0 ;; esac
 bin=$1
 shift
 faults=0
@@ -14,19 +15,20 @@ required=0
 only=
 while [ "$#" -gt 0 ]; do
     case "$1" in
+        -h|--help) usage 0 ;;
         --faults) faults=1 ;;
         --require-blenet) required=1 ;;
-        --only) [ "$#" -ge 2 ] || usage; shift; only=$1 ;;
-        *) usage ;;
+        --only) [ "$#" -ge 2 ] || usage 2 >&2; shift; only=$1 ;;
+        *) usage 2 >&2 ;;
     esac
     shift
 done
 
 base=${MATRIX_PORT:-17300}
 seed=${MATRIX_SEED:-1}
-case "$base" in 0*|*[!0-9]*) usage ;; esac
-case "$seed" in 0?*|*[!0-9]*) usage ;; esac
-[ "$base" -le 65493 ] && [ "$seed" -le 9223372036854775792 ] || usage
+case "$base" in 0*|*[!0-9]*) usage 2 >&2 ;; esac
+case "$seed" in 0?*|*[!0-9]*) usage 2 >&2 ;; esac
+[ "$base" -le 65493 ] && [ "$seed" -le 9223372036854775792 ] || usage 2 >&2
 
 executable() {
     if [ -x "$bin/$1" ]; then
