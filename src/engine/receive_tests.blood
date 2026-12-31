@@ -117,6 +117,17 @@ priv fn fake_inflate_too_big(_input: [u8], limit: u64, mut out: std.bytes.Bytes)
     limit + 1
 }
 
+priv fn fake_inflate_ping_append(_input: [u8], _limit: u64, mut out: std.bytes.Bytes) -> u64 {
+    assert (try blenet.wire.write_command(mut out, ping_command(2), [])).is_ok()
+    4
+}
+
+priv fn fake_inflate_ping_clear(_input: [u8], _limit: u64, mut out: std.bytes.Bytes) -> u64 {
+    out.clear()
+    assert (try blenet.wire.write_command(mut out, ping_command(2), [])).is_ok()
+    4
+}
+
 priv fn fake_deflate_unused(_input: [u8], _limit: u64, mut _out: std.bytes.Bytes) -> u64 { 0 }
 
 priv fn intercept_drop(_remote: std.sys.SocketAddr, mut _buf: std.bytes.Bytes) -> Verdict { .Drop }
@@ -168,10 +179,44 @@ test "short and malformed datagrams change nothing but stats" {
     let oversize: Vec<u8> = Vec.filled(4097, 0u8)
     e.receive(103, fixture_addr(9000), oversize)
     let st = e.stats()
-    assert st.received_datagrams == 4
-    assert st.received_bytes == 4101
+    assert st.received_datagrams == 2
+    assert st.received_bytes == 4
     assert e.peers[0].acknowledgements.len() == 0
     assert e.peers[0].incoming_data_total == 0
+}
+
+test "empty and oversized datagrams bypass stats and intercept" {
+    let e = Engine.new(Config { peer_count: 1, instance_tag: 1, intercept: .Some(intercept_emit) })?
+    let oversize: Vec<u8> = Vec.filled(4097, 0u8)
+    e.receive(100, fixture_addr(9000), [])
+    e.receive(101, fixture_addr(9000), oversize)
+    let st = e.stats()
+    assert st.received_datagrams == 0
+    assert st.received_bytes == 0
+    assert e.poll_event().is_none()
+
+    e.receive(102, fixture_addr(9000), [1u8])
+    assert e.stats().received_datagrams == 1
+    assert e.stats().received_bytes == 1
+    assert e.poll_event() is .Some(.Intercepted { .. })
+}
+
+test "custom decompress receives an empty body buffer" {
+    let append_comp = Compressor.Custom { compress: fake_deflate_unused, decompress: fake_inflate_ping_append }
+    let clear_comp = Compressor.Custom { compress: fake_deflate_unused, decompress: fake_inflate_ping_clear }
+    let ea = Engine.new(Config { peer_count: 1, instance_tag: 1, compressor: append_comp })?
+    let ec = Engine.new(Config { peer_count: 1, instance_tag: 2, compressor: clear_comp })?
+    let _ = fixture_connect(mut ea, 0, fixture_addr(9000), 1, 0)
+    let _ = fixture_connect(mut ec, 0, fixture_addr(9000), 1, 0)
+
+    let out = std.bytes.Bytes.new()
+    blenet.wire.write_header(mut out, blenet.wire.Header { peer_id: 0, session: 0, sent_time: .Some(100), compressed: true })
+    out.push_byte(1u8)
+
+    ea.receive(100, fixture_addr(9000), out.view_of())
+    ec.receive(100, fixture_addr(9000), out.view_of())
+    assert ea.peers[0].acknowledgements.len() == 1
+    assert ec.peers[0].acknowledgements.len() == 1
 }
 
 test "unknown peer ids and non-connect commands from 0x0FFF are ignored" {

@@ -43,6 +43,7 @@ pub struct Engine {
     priv flush_needed: bool = false
     priv range_coder: Option<blenet.compress.RangeCoder> = .None
     priv rx: std.bytes.Bytes
+    priv rx_body: std.bytes.Bytes
     priv rx_inflated: std.bytes.Bytes
     priv tx_body: std.bytes.Bytes
     priv tx_packed: std.bytes.Bytes
@@ -84,6 +85,7 @@ pub fn Engine.new(config: Config) -> Engine fails { Error } {
         maximum_packet_size: config.maximum_packet_size,
         maximum_waiting_data: config.maximum_waiting_data,
         rx: std.bytes.Bytes.with_capacity(cap),
+        rx_body: std.bytes.Bytes.with_capacity(cap),
         rx_inflated: std.bytes.Bytes.with_capacity(cap),
         tx_body: std.bytes.Bytes.with_capacity(cap),
         tx_packed: std.bytes.Bytes.with_capacity(cap),
