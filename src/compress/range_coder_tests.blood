@@ -43,6 +43,7 @@ priv fn load_rc_vectors() -> Vec<RcVector> needs { std.sys.Fs } fails { std.sys.
     vectors
 }
 
+@tag("fs")
 test "compress matches upstream vectors byte for byte" {
     provide { std.sys.Host } {
         let vectors = load_rc_vectors()?
@@ -58,6 +59,7 @@ test "compress matches upstream vectors byte for byte" {
     }
 }
 
+@tag("fs")
 test "compress rolls back out when output does not fit limit" {
     provide { std.sys.Host } {
         let vectors = load_rc_vectors()?
@@ -73,6 +75,7 @@ test "compress rolls back out when output does not fit limit" {
     }
 }
 
+@tag("fs")
 test "decompress matches upstream vectors with output" {
     provide { std.sys.Host } {
         let vectors = load_rc_vectors()?
@@ -101,6 +104,7 @@ test "decompress refuses to grow past the limit" {
     assert out.len() <= 100
 }
 
+@tag("native")
 test "property: round trip random and skewed payloads" {
     let enc = RangeCoder.new()
     let dec = RangeCoder.new()
