@@ -17,7 +17,17 @@ blood test --engine native --tag fs,native
 blood test --engine vm --skip-tag fs,native
 ```
 
-The last two commands split the full package by runner. Tests tagged `fs` read fixtures, including the 21 recorded C sessions. The `native` tag selects the 300-trial range coder property, which exceeds the VM byte cap.
+The last two commands split the full package by runner. Tests tagged `fs` read fixtures, including the 21 recorded C sessions. The `native` tag selects the 300-trial range coder property (which exceeds the VM byte cap) and Host tests that require host effects (`sim` and `live`).
+
+## Host
+
+```sh
+blood test src/host_tests.blood
+blood test src/host_live_tests.blood
+blood test --engine vm --skip-tag fs,native
+```
+
+Host SimNet tests are tagged `sim, native` and real-socket tests are tagged `live, native`. On 2026-12-31 on macOS arm64 with Blood 0.0.28, all three live loopback tests passed without changing `send_action` or `recv_action`: a 5000-byte reliable exchange and disconnect completed over `127.0.0.1`, connecting to a closed port kept the active peer connected, and a 5000-byte datagram sent to a real UDP socket was discarded while the following 4-byte datagram arrived intact.
 
 [TestNet](../src/engine/net_tests.blood) runs engines on a virtual clock. It advances to the next packet arrival or engine deadline. Its wire log records the time, direction and bytes of each send before the link applies loss, duplication and jitter.
 

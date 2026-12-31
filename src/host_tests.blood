@@ -42,7 +42,7 @@ test "socket errors map to the 5aa1b68 actions" {
     assert recv_action(io(.Invalid)) == .Fail
 }
 
-@tag("sim")
+@tag("sim", "native")
 test "an event-producing datagram returns before acks go out" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
         sim_start()
@@ -62,7 +62,7 @@ test "an event-producing datagram returns before acks go out" {
     }
 }
 
-@tag("sim")
+@tag("sim", "native")
 test "service retransmits inside a long timeout and returns at the timeout" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
         sim_start()
@@ -78,7 +78,7 @@ test "service retransmits inside a long timeout and returns at the timeout" {
     }
 }
 
-@tag("sim")
+@tag("sim", "native")
 test "two hosts connect over SimNet" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
         sim_start()
@@ -96,7 +96,7 @@ test "two hosts connect over SimNet" {
     }
 }
 
-@tag("sim")
+@tag("sim", "native")
 test "service drains at most 256 datagrams per round" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
         sim_start()
@@ -114,7 +114,7 @@ test "service drains at most 256 datagrams per round" {
     }
 }
 
-@tag("sim")
+@tag("sim", "native")
 test "a zero-length datagram ends the receive round" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
         sim_start()
@@ -132,7 +132,7 @@ test "a zero-length datagram ends the receive round" {
     }
 }
 
-@tag("sim")
+@tag("sim", "native")
 test "oversized datagrams are skipped without counting" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
         sim_start()
@@ -149,7 +149,7 @@ test "oversized datagrams are skipped without counting" {
     }
 }
 
-@tag("sim")
+@tag("sim", "native")
 test "service wakes on an arriving datagram" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
         sim_start()
@@ -166,7 +166,7 @@ test "service wakes on an arriving datagram" {
     }
 }
 
-@tag("sim")
+@tag("sim", "native")
 test "huge timeouts wait instead of returning at once" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
         sim_start()
@@ -183,7 +183,7 @@ test "huge timeouts wait instead of returning at once" {
     }
 }
 
-@tag("sim")
+@tag("sim", "native")
 test "disconnect_now reaches the peer before close" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
         sim_start()
@@ -203,7 +203,7 @@ test "disconnect_now reaches the peer before close" {
     }
 }
 
-@tag("sim")
+@tag("sim", "native")
 test "flush sends queued packets at once" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
         sim_start()
@@ -220,7 +220,7 @@ test "flush sends queued packets at once" {
     }
 }
 
-@tag("sim")
+@tag("sim", "native")
 test "stats count datagrams that reached the socket" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
         sim_start()
@@ -239,7 +239,7 @@ test "stats count datagrams that reached the socket" {
     }
 }
 
-@tag("sim")
+@tag("sim", "native")
 test "blocked sends are kept in order for the next call" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
         std.sim.Env.seed(3)
@@ -278,7 +278,7 @@ test "blocked sends are kept in order for the next call" {
     }
 }
 
-@tag("sim")
+@tag("sim", "native")
 test "each connect gets a fresh connect id" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed } {
         sim_start()
@@ -298,7 +298,7 @@ test "each connect gets a fresh connect id" {
     }
 }
 
-@tag("sim")
+@tag("sim", "native")
 test "an invalid config leaves no socket behind" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
         sim_start()
@@ -320,7 +320,7 @@ test "an invalid config leaves no socket behind" {
     }
 }
 
-@tag("sim")
+@tag("sim", "native")
 test "a failed open or a close leaves no socket behind" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
         sim_start()
@@ -346,7 +346,7 @@ test "a failed open or a close leaves no socket behind" {
     }
 }
 
-@tag("sim")
+@tag("sim", "native")
 test "tokio-enet 0.3.0: a failed send counts as packet loss" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, FailSentTime5000 } {
         sim_start()
@@ -365,7 +365,7 @@ test "tokio-enet 0.3.0: a failed send counts as packet loss" {
     }
 }
 
-@tag("sim")
+@tag("sim", "native")
 test "an unreachable peer does not stop service for others" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, RefusePort40999 } {
         sim_start()

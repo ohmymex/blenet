@@ -1,0 +1,98 @@
+namespace blenet
+
+priv fn live_now_ns() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now()
+}
+
+@tag("live", "native")
+test "two hosts exchange data over real loopback" {
+    provide { std.sys.Host } {
+        let server = Host.open(std.sys.SocketAddr.localhost(0), Config { peer_count: 4 })?
+        defer { let _ = try server.close() }
+        let client = Host.open(std.sys.SocketAddr.localhost(0), Config { peer_count: 1 })?
+        defer { let _ = try client.close() }
+
+        let cli_peer = client.connect(server.local_addr(), 2, 0)?
+        let srv_connected = false
+        let cli_connected = false
+        let deadline = live_now_ns() + 3_000_000_000u64
+
+        while !(srv_connected && cli_connected) && live_now_ns() < deadline {
+            if client.service(5)? is .Some(.Connected { .. }) { cli_connected = true }
+            if server.service(5)? is .Some(.Connected { .. }) { srv_connected = true }
+        }
+        assert cli_connected && srv_connected
+
+        let big: Vec<u8> = Vec.with_capacity<u8>(5000)
+        for i in 0..5000 {
+            big.push(((i * 31 + 7) & 0xFF).to_u8())
+        }
+        client.send(cli_peer, 0, big, .Reliable)?
+
+        let got_big = false
+        while !got_big && live_now_ns() < deadline {
+            let _ = client.service(5)?
+            if server.service(5)? is .Some(.Received { channel, bytes, .. }) {
+                assert channel == 0
+                assert bytes == big
+                got_big = true
+            }
+        }
+        assert got_big
+
+        client.disconnect(cli_peer, 0x42)?
+        let cli_disc = false
+        let srv_disc = false
+        while !(cli_disc && srv_disc) && live_now_ns() < deadline {
+            if client.service(5)? is .Some(.Disconnected { reason: .Local, .. }) {
+                cli_disc = true
+            }
+            if server.service(5)? is .Some(.Disconnected { data: 0x42, reason: .Remote, .. }) {
+                srv_disc = true
+            }
+        }
+        assert cli_disc && srv_disc
+    }
+}
+
+@tag("live", "native")
+test "a closed port does not break service" {
+    provide { std.sys.Host } {
+        let tmp = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        let port_res = try std.sys.Net.local_port(tmp)
+        std.sys.Net.close_quiet(move tmp)
+        let .Ok(closed_port) = port_res else { assert false }
+
+        let server = Host.open(std.sys.SocketAddr.localhost(0), Config { peer_count: 4 })?
+        defer { let _ = try server.close() }
+        let client = Host.open(std.sys.SocketAddr.localhost(0), Config { peer_count: 2 })?
+        defer { let _ = try client.close() }
+
+        let good = client.connect(server.local_addr(), 1, 0)?
+        let _bad = client.connect(std.sys.SocketAddr.localhost(closed_port), 1, 0)?
+        let end_ns = live_now_ns() + 1_500_000_000u64
+        while live_now_ns() < end_ns {
+            let _ = client.service(5)?
+            let _ = server.service(5)?
+        }
+        assert client.peer_info(good)?.state == .Connected
+    }
+}
+
+@tag("live", "native")
+test "an oversized datagram on a real socket is skipped" {
+    provide { std.sys.Host } {
+        let h = Host.open(std.sys.SocketAddr.localhost(0), Config { peer_count: 1, intercept: .Some(emit_all) })?
+        defer { let _ = try h.close() }
+        let sender = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move sender)
+
+        let big: Vec<u8> = Vec.filled(5000, 0xABu8)
+        let _ = std.sys.Net.send_to(sender, h.local_addr(), big)?
+        let _ = std.sys.Net.send_to(sender, h.local_addr(), [1u8, 2u8, 3u8, 4u8])?
+
+        let ev = h.service(500)?
+        assert ev is .Some(.Intercepted { bytes, .. }) && bytes == [1u8, 2u8, 3u8, 4u8]
+        assert h.stats().received_datagrams == 1
+    }
+}
