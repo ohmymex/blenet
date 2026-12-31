@@ -27,3 +27,85 @@ priv fn peer_disconnect(mut e: Engine, slot: u64, data: u32) -> bool {
     // Only the caller holds the TxQueue needed to flush before resetting the slot.
     true
 }
+
+/// Port of enet_peer_disconnect_now (peer.c).
+pub fn Engine.disconnect_now(
+    mut e: Engine,
+    now_ms: u32,
+    peer: PeerId,
+    data: u32,
+    mut tx: TxQueue,
+) fails { Error } {
+    let slot = resolve_peer(e, peer)?
+    let state = e.peers[slot].state
+    if state == .Disconnected { return }
+    if state != .Zombie && state != .Disconnecting {
+        peer_reset_queues(mut e, slot)
+        let command = system_command(blenet.wire.COMMAND_DISCONNECT, .Disconnect { data }, false)
+        let _ = queue_outgoing_command(mut e, slot, command, NIL, 0, 0)
+        e.flush(now_ms, mut tx)
+    }
+    peer_reset(mut e, slot)
+}
+
+pub fn Engine.disconnect(
+    mut e: Engine,
+    now_ms: u32,
+    peer: PeerId,
+    data: u32,
+    mut tx: TxQueue,
+) fails { Error } {
+    let slot = resolve_peer(e, peer)?
+    if peer_disconnect(mut e, slot, data) {
+        e.flush(now_ms, mut tx)
+        peer_reset(mut e, slot)
+    }
+}
+
+/// Port of enet_peer_disconnect_later (peer.c).
+pub fn Engine.disconnect_later(
+    mut e: Engine,
+    now_ms: u32,
+    peer: PeerId,
+    data: u32,
+    mut tx: TxQueue,
+) fails { Error } {
+    let slot = resolve_peer(e, peer)?
+    let state = e.peers[slot].state
+    if (state == .Connected || state == .DisconnectLater) && peer_has_outgoing_commands(e, slot) {
+        e.peers[slot].state = .DisconnectLater
+        e.peers[slot].event_data = data
+    } else if peer_disconnect(mut e, slot, data) {
+        e.flush(now_ms, mut tx)
+        peer_reset(mut e, slot)
+    }
+}
+
+/// Port of enet_protocol_handle_disconnect (protocol.c).
+priv fn handle_disconnect(mut e: Engine, slot: u64, command: blenet.wire.Command) -> Handled {
+    let .Disconnect { data } = command.body else { return .Stop }
+    let state = e.peers[slot].state
+    if state == .Disconnected || state == .Zombie || state == .AcknowledgingDisconnect {
+        return .Continue
+    }
+
+    peer_reset_queues(mut e, slot)
+    if state == .ConnectionSucceeded || state == .Disconnecting || state == .Connecting {
+        e.peers[slot].disconnect_reason = .Remote
+        dispatch_state(mut e, slot, .Zombie)
+    } else if state != .Connected && state != .DisconnectLater {
+        if state == .ConnectionPending { e.recalculate_bandwidth_limits = true }
+        peer_reset(mut e, slot)
+    } else if command.header.acknowledge {
+        e.peers[slot].disconnect_reason = .Remote
+        change_state(mut e, slot, .AcknowledgingDisconnect)
+    } else {
+        e.peers[slot].disconnect_reason = .Remote
+        dispatch_state(mut e, slot, .Zombie)
+    }
+
+    if e.peers[slot].state != .Disconnected {
+        e.peers[slot].event_data = data
+    }
+    .Continue
+}

@@ -124,6 +124,10 @@ priv fn process_incoming_body(
                 let .Some(slot) = slot_opt else { break }
                 handle_verify_connect(mut e, slot, immediate, cmd)
             },
+            .Disconnect { .. } => {
+                let .Some(slot) = slot_opt else { break }
+                handle_disconnect(mut e, slot, cmd)
+            },
             .Ping => {
                 let .Some(slot) = slot_opt else { break }
                 handle_ping(mut e, slot, cmd)

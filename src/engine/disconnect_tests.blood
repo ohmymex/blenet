@@ -1,0 +1,291 @@
+namespace blenet
+
+priv fn disconnect_cmd(data: u32, acknowledge: bool) -> blenet.wire.Command {
+    blenet.wire.Command {
+        header: blenet.wire.CommandHeader {
+            command: blenet.wire.COMMAND_DISCONNECT,
+            acknowledge,
+            unsequenced: !acknowledge,
+            channel_id: blenet.wire.SYSTEM_CHANNEL,
+            reliable_sequence_number: 1,
+        },
+        body: .Disconnect { data },
+    }
+}
+
+test "disconnect is confirmed before either side reports it" {
+    let net = testnet_new(5, 1000, Faults { delay_ms: 20 })
+    let server = testnet_add(mut net, Config { peer_count: 4, instance_tag: 1 })
+    let client = testnet_add(mut net, Config { peer_count: 1, instance_tag: 2 })
+    let id = testnet_connect(mut net, client, server, 2, 0)
+    testnet_run_until(mut net, 1500)
+    net.nodes[client].events.clear()
+    net.nodes[client].engine.disconnect(net.now, id, 0x42, mut net.nodes[client].tx)?
+    assert net.nodes[client].engine.peer_info(id)?.state == .Disconnecting
+    testnet_run_until(mut net, 3000)
+    let srv_last = net.nodes[server].events.len() - 1
+    assert net.nodes[server].events[srv_last] is .Disconnected { data: 0x42, reason: .Remote, .. }
+    assert net.nodes[client].events[0] is .Disconnected { data: 0, reason: .Local, .. }
+}
+
+test "disconnect drops queued data and acks only DISCONNECT afterwards" {
+    let net = testnet_new(1, 1000, Faults { delay_ms: 10 })
+    let server = testnet_add(mut net, Config { peer_count: 4, instance_tag: 1 })
+    let client = testnet_add(mut net, Config { peer_count: 1, instance_tag: 2 })
+    let id = testnet_connect(mut net, client, server, 1, 0)
+    testnet_run_until(mut net, 1200)
+    net.nodes[server].events.clear()
+
+    net.nodes[client].engine.send(id, 0, [0xAAu8], .Reliable)?
+    net.nodes[client].engine.disconnect(net.now, id, 0x10, mut net.nodes[client].tx)?
+    testnet_run_until(mut net, 1500)
+    for i in 0..net.nodes[server].events.len() {
+        assert !(net.nodes[server].events[i] is .Received { .. })
+    }
+
+    let e = Engine.new(Config { peer_count: 1, instance_tag: 3 })?
+    let _ = fixture_connect(mut e, 0, fixture_addr(9000), 1, 0)
+    e.peers[0].state = .AcknowledgingDisconnect
+    e.receive(2000, fixture_addr(9000), fixture_datagram(0, 0, .Some(2000), [reliable(0, 1)], [[1]]))
+    assert e.peers[0].acknowledgements.len() == 0
+    e.receive(2001, fixture_addr(9000), fixture_datagram(0, 0, .Some(2001), [disconnect_cmd(5, true)], [[]]))
+    assert e.peers[0].acknowledgements.len() == 1
+}
+
+test "disconnect while connecting sends an unsequenced DISCONNECT and resets" {
+    let e = Engine.new(Config { peer_count: 1, instance_tag: 1 })?
+    let id = e.connect(1000, fixture_addr(9000), 2, 0, 0x1234)?
+    let tx = TxQueue.new()
+    e.disconnect(1000, id, 0x55, mut tx)?
+    assert (try e.peer_info(id)).err() == .Some(Error.StalePeer)
+    assert e.poll_event().is_none()
+    assert tx.len() == 1
+    let dec = fixture_decode(tx.datagram(0), false)
+    assert dec.commands.len() == 1
+    assert dec.commands[0].header.command == blenet.wire.COMMAND_DISCONNECT
+    assert dec.commands[0].header.unsequenced
+    assert !dec.commands[0].header.acknowledge
+    assert dec.commands[0].body is .Disconnect { data: 0x55 }
+}
+
+test "disconnect_later waits for queued packets" {
+    let net = testnet_new(2, 1000, Faults { delay_ms: 10 })
+    let server = testnet_add(mut net, Config { peer_count: 4, instance_tag: 1 })
+    let client = testnet_add(mut net, Config { peer_count: 1, instance_tag: 2 })
+    let id = testnet_connect(mut net, client, server, 1, 0)
+    testnet_run_until(mut net, 1200)
+    net.nodes[server].events.clear()
+    let log_start = net.log.len()
+
+    for i in 0..10 {
+        net.nodes[client].engine.send(id, 0, [i.to_u8()], .Reliable)?
+    }
+    net.nodes[client].engine.disconnect_later(net.now, id, 7, mut net.nodes[client].tx)?
+    assert net.nodes[client].engine.peer_info(id)?.state == .DisconnectLater
+    testnet_run_until(mut net, 2000)
+
+    assert net.nodes[server].events.len() == 11
+    for i in 0..10 {
+        if net.nodes[server].events[i] is .Received { bytes, .. } {
+            assert bytes == [i.to_u8()]
+        } else {
+            assert false
+        }
+    }
+    assert net.nodes[server].events[10] is .Disconnected { data: 7, reason: .Remote, .. }
+
+    let last_ack_idx: u64 = 0
+    let disconnect_idx: u64 = 0
+    let saw_disconnect = false
+    for i in log_start..net.log.len() {
+        let dec = fixture_decode(net.log[i].bytes, false)
+        for j in 0..dec.commands.len() {
+            if net.log[i].from == server &&
+               dec.commands[j].header.command == blenet.wire.COMMAND_ACKNOWLEDGE &&
+               dec.commands[j].header.channel_id == 0 {
+                last_ack_idx = i
+            }
+            if net.log[i].from == client && !saw_disconnect && dec.commands[j].header.command == blenet.wire.COMMAND_DISCONNECT {
+                disconnect_idx = i
+                saw_disconnect = true
+            }
+        }
+    }
+    assert saw_disconnect
+    assert disconnect_idx > last_ack_idx
+}
+
+test "disconnect_later with empty queues disconnects at once" {
+    let net = testnet_new(3, 1000, Faults { delay_ms: 10 })
+    let server = testnet_add(mut net, Config { peer_count: 4, instance_tag: 1 })
+    let client = testnet_add(mut net, Config { peer_count: 1, instance_tag: 2 })
+    let id = testnet_connect(mut net, client, server, 1, 0)
+    testnet_run_until(mut net, 1200)
+    // Drain the automatic ping so all outgoing queues are empty.
+    assert !peer_has_outgoing_commands(net.nodes[client].engine, 0)
+    net.nodes[client].engine.disconnect_later(net.now, id, 9, mut net.nodes[client].tx)?
+    assert net.nodes[client].engine.peer_info(id)?.state == .Disconnecting
+}
+
+test "disconnect_now notifies the peer and resets without a local event" {
+    let net = testnet_new(4, 1000, Faults { delay_ms: 10 })
+    let server = testnet_add(mut net, Config { peer_count: 4, instance_tag: 1 })
+    let client = testnet_add(mut net, Config { peer_count: 1, instance_tag: 2 })
+    let id = testnet_connect(mut net, client, server, 1, 0)
+    testnet_run_until(mut net, 1200)
+    net.nodes[client].events.clear()
+    net.nodes[server].events.clear()
+
+    net.nodes[client].engine.disconnect_now(net.now, id, 0x33, mut net.nodes[client].tx)?
+    assert (try net.nodes[client].engine.peer_info(id)).err() == .Some(Error.StalePeer)
+    assert net.nodes[client].tx.len() == 1
+    let dec = fixture_decode(net.nodes[client].tx.datagram(0), false)
+    assert dec.commands[0].header.command == blenet.wire.COMMAND_DISCONNECT
+    assert dec.commands[0].header.unsequenced
+    testnet_run_until(mut net, 1300)
+    assert net.nodes[client].events.len() == 0
+    assert net.nodes[server].events.len() == 1
+    assert net.nodes[server].events[0] is .Disconnected { data: 0x33, reason: .Remote, .. }
+
+    let ez = Engine.new(Config { peer_count: 2, instance_tag: 10 })?
+    let iz = fixture_connect(mut ez, 0, fixture_addr(9000), 1, 0)
+    ez.peers[0].state = .Zombie
+    let tx = TxQueue.new()
+    ez.disconnect_now(1000, iz, 1, mut tx)?
+    assert tx.len() == 0
+    assert ez.peers[0].state == .Disconnected
+
+    let ed = fixture_connect(mut ez, 1, fixture_addr(9001), 1, 0)
+    ez.peers[1].state = .Disconnecting
+    ez.disconnect_now(1000, ed, 2, mut tx)?
+    assert tx.len() == 0
+    assert ez.peers[1].state == .Disconnected
+}
+
+test "handle_disconnect follows the C state table" {
+    let e = Engine.new(Config { peer_count: 9, instance_tag: 1 })?
+    for s in 0..9 {
+        let _ = fixture_connect(mut e, s, fixture_addr((9000 + s).to_u16()), 1, 0)
+    }
+    e.peers[0].state = .Connecting
+    assert handle_disconnect(mut e, 0, disconnect_cmd(10, false)) is .Continue
+    assert e.peers[0].state == .Zombie && e.peers[0].event_data == 10
+
+    e.peers[1].state = .ConnectionSucceeded
+    assert handle_disconnect(mut e, 1, disconnect_cmd(11, false)) is .Continue
+    assert e.peers[1].state == .Zombie && e.peers[1].event_data == 11
+
+    e.peers[2].state = .Disconnecting
+    assert handle_disconnect(mut e, 2, disconnect_cmd(12, false)) is .Continue
+    assert e.peers[2].state == .Zombie && e.peers[2].event_data == 12
+
+    e.peers[3].state = .AcknowledgingConnect
+    assert handle_disconnect(mut e, 3, disconnect_cmd(13, false)) is .Continue
+    assert e.peers[3].state == .Disconnected
+
+    e.peers[4].state = .ConnectionPending
+    assert handle_disconnect(mut e, 4, disconnect_cmd(14, false)) is .Continue
+    assert e.peers[4].state == .Disconnected
+    assert e.recalculate_bandwidth_limits
+
+    e.peers[5].state = .Connected
+    assert handle_disconnect(mut e, 5, disconnect_cmd(15, true)) is .Continue
+    assert e.peers[5].state == .AcknowledgingDisconnect && e.peers[5].event_data == 15
+
+    e.peers[6].state = .Connected
+    assert handle_disconnect(mut e, 6, disconnect_cmd(16, false)) is .Continue
+    assert e.peers[6].state == .Zombie && e.peers[6].event_data == 16
+
+    e.peers[7].state = .AcknowledgingDisconnect
+    assert handle_disconnect(mut e, 7, disconnect_cmd(17, true)) is .Continue
+    assert e.peers[7].state == .AcknowledgingDisconnect && e.peers[7].event_data == 0
+
+    e.peers[8].state = .Zombie
+    assert handle_disconnect(mut e, 8, disconnect_cmd(18, false)) is .Continue
+    assert e.peers[8].state == .Zombie && e.peers[8].event_data == 0
+}
+
+test "acknowledging disconnect becomes zombie when the ack is written" {
+    let e = Engine.new(Config { peer_count: 1, instance_tag: 1 })?
+    let _ = fixture_connect(mut e, 0, fixture_addr(9000), 1, 0)
+    e.receive(2000, fixture_addr(9000), fixture_datagram(0, 0, .Some(2000), [disconnect_cmd(0x21, true)], [[]]))
+    assert e.peers[0].state == .AcknowledgingDisconnect
+    assert e.peers[0].event_data == 0x21
+    let tx = TxQueue.new()
+    e.tick(2000, mut tx)
+    assert e.peers[0].state == .Zombie
+    assert e.poll_event() is .Some(.Disconnected { data: 0x21, reason: .Remote, .. })
+}
+
+test "reset_peer sends nothing" {
+    let net = testnet_new(6, 1000, Faults { delay_ms: 10 })
+    let server = testnet_add(mut net, Config { peer_count: 4, instance_tag: 1 })
+    let client = testnet_add(mut net, Config { peer_count: 1, instance_tag: 2 })
+    let id = testnet_connect(mut net, client, server, 1, 0)
+    testnet_run_until(mut net, 1200)
+    net.nodes[server].events.clear()
+    let log_len = net.log.len()
+    net.nodes[client].engine.reset_peer(id)?
+    assert net.nodes[client].tx.len() == 0
+    assert net.log.len() == log_len
+    testnet_run_until(mut net, 35000)
+    assert net.nodes[server].events.len() == 1
+    assert net.nodes[server].events[0] is .Disconnected { reason: .Timeout, .. }
+}
+
+test "reconnect rotates the session and ignores old datagrams" {
+    let net = testnet_new(7, 1000, Faults { delay_ms: 10 })
+    let server = testnet_add(mut net, Config { peer_count: 4, instance_tag: 1 })
+    let client = testnet_add(mut net, Config { peer_count: 1, instance_tag: 2 })
+    let id1 = testnet_connect(mut net, client, server, 1, 0)
+    testnet_run_until(mut net, 1200)
+    assert net.nodes[server].engine.peers[0].incoming_session_id == 0
+    assert net.nodes[server].engine.peers[0].outgoing_session_id == 0
+
+    let log_before = net.log.len()
+    net.nodes[client].engine.send(id1, 0, [0x77u8], .Reliable)?
+    testnet_run_until(mut net, 1300)
+    let stale_dg: Vec<u8> = []
+    for i in log_before..net.log.len() {
+        if net.log[i].from == client {
+            let dec = fixture_decode(net.log[i].bytes, false)
+            if dec.commands.len() > 0 && dec.commands[0].header.command == blenet.wire.COMMAND_SEND_RELIABLE {
+                stale_dg = net.log[i].bytes.clone()
+                break
+            }
+        }
+    }
+    assert stale_dg.len() > 0
+
+    net.nodes[client].engine.disconnect(net.now, id1, 0, mut net.nodes[client].tx)?
+    testnet_run_until(mut net, 1500)
+
+    let id2 = testnet_connect(mut net, client, server, 1, 0)
+    assert id2 != id1
+    testnet_run_until(mut net, 1800)
+    assert net.nodes[server].engine.peers[0].incoming_session_id == 1
+    assert net.nodes[server].engine.peers[0].outgoing_session_id == 1
+
+    net.nodes[server].events.clear()
+    let acks_before = net.nodes[server].engine.peers[0].acknowledgements.len()
+    let cli_addr = net.nodes[client].addr
+    net.nodes[server].engine.receive(net.now, cli_addr, stale_dg)
+    assert net.nodes[server].engine.peers[0].acknowledgements.len() == acks_before
+    assert net.nodes[server].engine.poll_event().is_none()
+}
+
+test "disconnect calls refuse stale and foreign ids" {
+    let a = Engine.new(Config { peer_count: 1, instance_tag: 1 })?
+    let b = Engine.new(Config { peer_count: 1, instance_tag: 2 })?
+    let id = fixture_connect(mut a, 0, fixture_addr(9000), 1, 0)
+    let tx = TxQueue.new()
+
+    assert (try b.disconnect(1000, id, 0, mut tx)).err() == .Some(Error.WrongHost)
+    assert (try b.disconnect_later(1000, id, 0, mut tx)).err() == .Some(Error.WrongHost)
+    assert (try b.disconnect_now(1000, id, 0, mut tx)).err() == .Some(Error.WrongHost)
+
+    a.reset_peer(id)?
+    assert (try a.disconnect(1000, id, 0, mut tx)).err() == .Some(Error.StalePeer)
+    assert (try a.disconnect_later(1000, id, 0, mut tx)).err() == .Some(Error.StalePeer)
+    assert (try a.disconnect_now(1000, id, 0, mut tx)).err() == .Some(Error.StalePeer)
+}
