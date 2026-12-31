@@ -1,0 +1,544 @@
+namespace blenet
+
+@tag("sim", "native")
+test "A4 through Host: CONNECT retransmits at 0, 0.5, 1.5, 3.5, 7.5 and 15.5 s, then times out at 31.5 s without a datagram" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        sim_start()
+        let sink = sink_open(40999)?
+        defer std.sys.Net.close_quiet(move sink)
+        let h = Host.open(sim_addr(40002), Config { peer_count: 1 })?
+        defer { let _ = try h.close() }
+        let id = h.connect(sim_addr(40999), 1, 0)?
+        let t0 = host_now_ms()
+        let arrivals: Vec<u32> = []
+        let event: Option<Event> = .None
+        while event.is_none() && time_difference(host_now_ms(), t0) <= 40000 {
+            event = h.service(0)?
+            for _ in sink_read(sink)? { arrivals.push(time_difference(host_now_ms(), t0)) }
+            if event.is_none() { advance_ms(1) }
+        }
+        assert arrivals == [0, 500, 1500, 3500, 7500, 15500]
+        assert time_difference(host_now_ms(), t0) == 31500
+        assert event is .Some(.Disconnected { reason: .Timeout, data: 0, .. })
+        assert (try h.peer_info(id)).err() == .Some(Error.StalePeer)
+    }
+}
+
+@tag("sim", "native")
+test "A8 through Host: a full queue refuses a send and leaves no partial packet" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        sim_start()
+        let server = Host.open(sim_addr(40001), Config { peer_count: 4 })?
+        defer { let _ = try server.close() }
+        let client = Host.open(sim_addr(40002), Config { peer_count: 1, outgoing_quota: 10000 })?
+        defer { let _ = try client.close() }
+        let id = client.connect(sim_addr(40001), 1, 0)?
+        let _ = pump(mut client, mut server, 1100)?
+        let a: Vec<u8> = Vec.filled(6000, 0xA1)
+        let b: Vec<u8> = Vec.filled(6000, 0xB2)
+        let c: Vec<u8> = Vec.filled(3000, 0xC3)
+        client.send(id, 0, a, .Reliable)?
+        assert (try client.send(id, 0, b, .Reliable)).err() == .Some(Error.QueueFull)
+        client.send(id, 0, c, .Reliable)?
+        let got = pump(mut client, mut server, 1600)?
+        assert received_payloads(got.b, 0) == [a, c]
+    }
+}
+
+priv fn connect_hosts(mut client: Host, mut server: Host, channels: u8) -> (PeerId, PeerId)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sim.ClockCtrl, std.sim.NetCtrl }
+    fails { Error, std.sys.IoError }
+{
+    let id = client.connect(server.local_addr(), channels, 7)?
+    let got = pump(mut client, mut server, host_now_ms().wrapping_add(100))?
+    assert got.a.len() == 1 && got.b.len() == 1
+    assert got.a[0] is .Connected { peer, data: 0, .. } && peer == id
+    let .Connected { peer, data: 7, .. } = got.b[0] else { assert false }
+    (id, peer)
+}
+
+priv fn send_three(mut client: Host, id: PeerId) fails { Error } {
+    client.send(id, 0, [0xA0], .Reliable)?
+    client.send(id, 1, [0xB1], .Unreliable { unreliable_fragments: false })?
+    client.send(id, 2, [0xC2], .Unsequenced { unreliable_fragments: false })?
+}
+
+@tag("sim", "native")
+test "A4 through Host: handshake and three deliveries on three channels" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        sim_start()
+        let server = Host.open(sim_addr(40001), Config { peer_count: 1 })?
+        defer { let _ = try server.close() }
+        let client = Host.open(sim_addr(40002), Config { peer_count: 1 })?
+        defer { let _ = try client.close() }
+        let (id, remote) = connect_hosts(mut client, mut server, 3)?
+        send_three(mut client, id)?
+        let got = pump(mut client, mut server, 1300)?
+        assert got.a.is_empty() && got.b.len() == 3
+        let expected: Vec<Delivery> = [
+            .Reliable,
+            .Unreliable { unreliable_fragments: false },
+            .Unsequenced { unreliable_fragments: false },
+        ]
+        for ev in got.b {
+            let .Received { peer, channel, delivery, .. } = ev else { assert false }
+            assert peer == remote && delivery == expected[channel.to_u64()]
+        }
+        assert received_payloads(got.b, 0) == [[0xA0u8]]
+        assert received_payloads(got.b, 1) == [[0xB1u8]]
+        assert received_payloads(got.b, 2) == [[0xC2u8]]
+    }
+}
+
+@tag("sim", "native")
+test "A4 through Host: 80000 reliable bytes arrive intact in every codec mode" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        let payload = fragment_pattern(80000)
+        for mode in 0..4 {
+            std.sim.Env.seed(7)
+            sim_start()
+            let port = 40001u16 + mode.to_u16() * 2
+            let checksum: Checksum = if mode % 2 == 1 { .Crc32 } else { .Off }
+            let compressor: Compressor = if mode >= 2 { .RangeCoder } else { .Off }
+            let server = Host.open(sim_addr(port), Config { peer_count: 1, checksum, compressor })?
+            defer { let _ = try server.close() }
+            let client = Host.open(sim_addr(port + 1), Config { peer_count: 1, checksum, compressor })?
+            defer { let _ = try client.close() }
+            let (id, remote) = connect_hosts(mut client, mut server, 1)?
+            std.sim.Env.set_net_faults(std.sim.NetFaults {
+                drop_one_in: 20, base_delay_ns: 5_000_000, max_jitter_ns: 10_000_000,
+            })
+            client.send(id, 0, payload, .Reliable)?
+            let got = pump(mut client, mut server, 10000)?
+            assert got.a.is_empty() && got.b.len() == 1
+            let .Received { peer, channel: 0, bytes, delivery: .Reliable } = got.b[0] else { assert false }
+            assert peer == remote && bytes == payload
+        }
+    }
+}
+
+priv fn timed_out(mut h: Host, id: PeerId, start: u32) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError }
+{
+    let sent = h.stats().sent_datagrams
+    let .Some(event) = h.service(0)? else { return false }
+    assert event is .Disconnected { peer, reason: .Timeout, data: 0, .. } && peer == id
+    assert h.stats().sent_datagrams == sent
+    let elapsed = time_difference(host_now_ms(), start)
+    assert elapsed >= 5000 && elapsed <= 30000
+    true
+}
+
+@tag("sim", "native")
+test "A4 through Host: a silent peer times out between 5 and 30 s without a final datagram" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        sim_start()
+        let server = Host.open(sim_addr(40001), Config { peer_count: 1 })?
+        defer { let _ = try server.close() }
+        let client = Host.open(sim_addr(40002), Config { peer_count: 1 })?
+        defer { let _ = try client.close() }
+        let (id, remote) = connect_hosts(mut client, mut server, 1)?
+        let quiet = pump(mut client, mut server, 3000)?
+        assert quiet.a.is_empty() && quiet.b.is_empty()
+        std.sim.Env.partition_both(std.sim.Endpoint.loopback(40001), std.sim.Endpoint.loopback(40002))
+        let start = host_now_ms()
+        let client_done = false
+        let server_done = false
+        while time_difference(host_now_ms(), start) <= 30000 {
+            if !client_done { client_done = timed_out(mut client, id, start)? }
+            if !server_done { server_done = timed_out(mut server, remote, start)? }
+            if client_done && server_done { break }
+            advance_ms(1)
+        }
+        assert client_done && server_done
+    }
+}
+
+@tag("sim", "native")
+test "A4 through Host: disconnect is confirmed before either side reports it" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        sim_start()
+        std.sim.Env.set_net_faults(std.sim.NetFaults { base_delay_ns: 20_000_000 })
+        let server = Host.open(sim_addr(40001), Config { peer_count: 1 })?
+        defer { let _ = try server.close() }
+        let client = Host.open(sim_addr(40002), Config { peer_count: 1 })?
+        defer { let _ = try client.close() }
+        let (id, remote) = connect_hosts(mut client, mut server, 1)?
+        let start = host_now_ms()
+        client.disconnect(id, 0x42)?
+        let early = pump(mut client, mut server, start + 19)?
+        assert early.a.is_empty() && early.b.is_empty()
+        let ack = pump(mut client, mut server, start + 39)?
+        assert ack.a.is_empty() && ack.b.len() == 1
+        assert ack.b[0] is .Disconnected { peer, data: 0x42, reason: .Remote, .. } && peer == remote
+        let done = pump(mut client, mut server, start + 100)?
+        assert done.b.is_empty() && done.a.len() == 1
+        assert done.a[0] is .Disconnected { peer, data: 0, reason: .Local, .. } && peer == id
+    }
+}
+
+@tag("sim", "native")
+test "A4 through Host: disconnect_later delivers queued packets first" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        sim_start()
+        let server = Host.open(sim_addr(40001), Config { peer_count: 1 })?
+        defer { let _ = try server.close() }
+        let client = Host.open(sim_addr(40002), Config { peer_count: 1 })?
+        defer { let _ = try client.close() }
+        let (id, remote) = connect_hosts(mut client, mut server, 1)?
+        for i in 0..10 { client.send(id, 0, [i.to_u8()], .Reliable)? }
+        client.disconnect_later(id, 7)?
+        let got = pump(mut client, mut server, 1600)?
+        assert got.b.len() == 11
+        for i in 0..10 {
+            let .Received { peer, channel: 0, bytes, delivery: .Reliable } = got.b[i] else { assert false }
+            assert peer == remote && bytes == [i.to_u8()]
+        }
+        assert got.b[10] is .Disconnected { peer, data: 7, reason: .Remote, .. } && peer == remote
+        assert got.a.len() == 1 && got.a[0] is .Disconnected { reason: .Local, data: 0, .. }
+    }
+}
+
+@tag("sim", "native")
+test "A4 through Host: disconnect_now notifies the peer without a local event" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        sim_start()
+        let server = Host.open(sim_addr(40001), Config { peer_count: 1 })?
+        defer { let _ = try server.close() }
+        let client = Host.open(sim_addr(40002), Config { peer_count: 1 })?
+        defer { let _ = try client.close() }
+        let (id, remote) = connect_hosts(mut client, mut server, 1)?
+        client.disconnect_now(id, 0x33)?
+        let got = pump(mut client, mut server, 1600)?
+        assert got.a.is_empty() && got.b.len() == 1
+        assert got.b[0] is .Disconnected { peer, data: 0x33, reason: .Remote, .. } && peer == remote
+        assert (try client.peer_info(id)).err() == .Some(Error.StalePeer)
+    }
+}
+
+@tag("sim", "native")
+test "A4 through Host: reconnect reuses the slot with a new PeerId" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        sim_start()
+        let server = Host.open(sim_addr(40001), Config { peer_count: 1 })?
+        defer { let _ = try server.close() }
+        let client = Host.open(sim_addr(40002), Config { peer_count: 1 })?
+        defer { let _ = try client.close() }
+        let (old, first) = connect_hosts(mut client, mut server, 1)?
+        client.disconnect(old, 9)?
+        let end = pump(mut client, mut server, 1200)?
+        assert end.a[0] is .Disconnected { reason: .Local, .. }
+        assert end.b[0] is .Disconnected { reason: .Remote, data: 9, .. }
+        let (id, second) = connect_hosts(mut client, mut server, 1)?
+        assert id.index() == old.index() && id != old
+        assert second.index() == first.index() && second != first
+        assert (try client.send(old, 0, [1], .Reliable)).err() == .Some(Error.StalePeer)
+        assert (try server.send(first, 0, [2], .Reliable)).err() == .Some(Error.StalePeer)
+        assert (try client.peer_info(old)).err() == .Some(Error.StalePeer)
+        assert (try server.peer_info(first)).err() == .Some(Error.StalePeer)
+        client.send(id, 0, [3], .Reliable)?
+        server.send(second, 0, [4], .Reliable)?
+        let got = pump(mut client, mut server, 1600)?
+        assert received_payloads(got.b, 0) == [[3u8]]
+        assert received_payloads(got.a, 0) == [[4u8]]
+    }
+}
+
+@tag("sim", "native")
+test "A4 through Host: reliable data arrives once and in order under loss" (seed: u64) {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        std.sim.Env.seed(seed)
+        sim_start()
+        let server = Host.open(sim_addr(40001), Config { peer_count: 1 })?
+        defer { let _ = try server.close() }
+        let client = Host.open(sim_addr(40002), Config { peer_count: 1 })?
+        defer { let _ = try client.close() }
+        let (id, remote) = connect_hosts(mut client, mut server, 2)?
+        std.sim.Env.set_net_faults(std.sim.NetFaults {
+            drop_one_in: 10, base_delay_ns: 2_000_000, max_jitter_ns: 15_000_000,
+        })
+        for i in 0..200 {
+            let channel = (i % 2).to_u8()
+            client.send(id, channel, [channel, i.to_u8()], .Reliable)?
+            client.flush()
+        }
+        let got = pump(mut client, mut server, 15000)?
+        assert got.a.is_empty() && got.b.len() == 200
+        let next = [0u64, 1u64]
+        for event in got.b {
+            let .Received { peer, channel, bytes, delivery: .Reliable } = event else { assert false }
+            assert peer == remote && channel < 2
+            let ch = channel.to_u64()
+            assert bytes == [channel, next[ch].to_u8()]
+            next[ch] += 2
+        }
+        assert next == [200, 201]
+        assert client.peer_info(id)?.state == .Connected
+        assert server.peer_info(remote)?.state == .Connected
+        assert client.stats().sent_datagrams > server.stats().received_datagrams
+    }
+}
+
+@derive(Eq, Show)
+priv enum HostObservation {
+    Connected { data: u32 }
+    Received { channel: u8, delivery: Delivery, bytes: Vec<u8> }
+    Disconnected { reason: DisconnectReason, data: u32 }
+}
+
+priv fn observe(mut log: Vec<HostObservation>, events: Vec<Event>) {
+    for ev in events {
+        match ev {
+            .Connected { data, .. } => log.push(.Connected { data }),
+            .Received { channel, delivery, bytes, .. } => {
+                log.push(.Received { channel, delivery, bytes: bytes.clone() })
+            },
+            .Disconnected { reason, data, .. } => log.push(.Disconnected { reason, data }),
+            .Intercepted { .. } => assert false,
+        }
+    }
+}
+
+priv fn host_trace() -> (Vec<HostObservation>, Vec<HostObservation>, HostStats, HostStats)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sim.ClockCtrl, std.sim.NetCtrl, std.sim.TapeCtrl }
+    fails { Error, std.sys.IoError }
+{
+    std.sim.Env.seed(7)
+    sim_start()
+    std.sim.Env.set_net_faults(std.sim.NetFaults { base_delay_ns: 5_000_000, max_jitter_ns: 10_000_000 })
+    let server = Host.open(sim_addr(40001), Config { peer_count: 1 })?
+    defer { let _ = try server.close() }
+    let client = Host.open(sim_addr(40002), Config { peer_count: 1 })?
+    defer { let _ = try client.close() }
+    let a: Vec<HostObservation> = []
+    let b: Vec<HostObservation> = []
+    let id = client.connect(server.local_addr(), 3, 7)?
+    let start = pump(mut client, mut server, 1200)?
+    observe(mut a, start.a)
+    observe(mut b, start.b)
+    send_three(mut client, id)?
+    let payload = fragment_pattern(80000)
+    client.send(id, 0, payload, .Reliable)?
+    let got = pump(mut client, mut server, 5000)?
+    assert got.b.len() == 4 && received_payloads(got.b, 0) == [[0xA0u8], payload]
+    observe(mut a, got.a)
+    observe(mut b, got.b)
+    client.disconnect(id, 33)?
+    let end = pump(mut client, mut server, 5500)?
+    observe(mut a, end.a)
+    observe(mut b, end.b)
+    assert a.len() == 2 && a[1] is .Disconnected { reason: .Local, data: 0 }
+    assert b.len() == 6 && b[5] is .Disconnected { reason: .Remote, data: 33 }
+    (move a, move b, client.stats(), server.stats())
+}
+
+@tag("sim", "native")
+test "A4 through Host: the same seed gives the same events and stats" {
+    let first = provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        host_trace()?
+    }
+    let second = provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        host_trace()?
+    }
+    assert first == second
+}
+
+priv fn check_foreign_id()
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sim.ClockCtrl, std.sim.NetCtrl }
+    fails { Error, std.sys.IoError }
+{
+    sim_start()
+    let server = Host.open(sim_addr(40001), Config { peer_count: 1 })?
+    defer { let _ = try server.close() }
+    let client = Host.open(sim_addr(40002), Config { peer_count: 1 })?
+    defer { let _ = try client.close() }
+    let (id, remote) = connect_hosts(mut client, mut server, 1)?
+    assert id.index() == remote.index()
+    assert (try server.send(id, 0, [1], .Reliable)).err() == .Some(Error.WrongHost)
+    assert (try server.peer_info(id)).err() == .Some(Error.WrongHost)
+    assert (try server.disconnect(id, 0)).err() == .Some(Error.WrongHost)
+    assert (try server.set_timeout(id, 10, 50, 500)).err() == .Some(Error.WrongHost)
+    assert server.peer_info(remote)?.state == .Connected
+}
+
+@tag("sim", "native")
+test "A8 through Host: ids from another host are refused" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        check_foreign_id()?
+    }
+}
+
+@tag("sim", "native")
+test "A8 through Host: hosts with identical random bytes still refuse each other's ids" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed } {
+        check_foreign_id()?
+    }
+}
+
+@tag("sim", "native")
+test "A8 through Host: ids from an ended connection are refused" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        sim_start()
+        let server = Host.open(sim_addr(40001), Config { peer_count: 1 })?
+        defer { let _ = try server.close() }
+        let client = Host.open(sim_addr(40002), Config { peer_count: 1 })?
+        defer { let _ = try client.close() }
+        let (id, _) = connect_hosts(mut client, mut server, 1)?
+        client.disconnect(id, 0)?
+        let ended = pump(mut client, mut server, 1200)?
+        assert ended.a[0] is .Disconnected { peer, reason: .Local, .. } && peer == id
+        assert (try client.peer_info(id)).err() == .Some(Error.StalePeer)
+        assert (try client.send(id, 0, [1], .Reliable)).err() == .Some(Error.StalePeer)
+        assert (try client.ping(id)).err() == .Some(Error.StalePeer)
+        assert (try client.set_timeout(id, 10, 50, 500)).err() == .Some(Error.StalePeer)
+        assert (try client.set_ping_interval(id, 250)).err() == .Some(Error.StalePeer)
+        assert (try client.throttle_configure(id, 100, 2, 2)).err() == .Some(Error.StalePeer)
+        assert (try client.disconnect(id, 0)).err() == .Some(Error.StalePeer)
+        assert (try client.disconnect_now(id, 0)).err() == .Some(Error.StalePeer)
+        assert (try client.disconnect_later(id, 0)).err() == .Some(Error.StalePeer)
+        assert (try client.reset_peer(id)).err() == .Some(Error.StalePeer)
+    }
+}
+
+@tag("sim", "native")
+test "A8 through Host: invalid sends are refused before anything is queued" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        sim_start()
+        let server = Host.open(sim_addr(40001), Config { peer_count: 1 })?
+        defer { let _ = try server.close() }
+        let client = Host.open(sim_addr(40002), Config { peer_count: 1, maximum_packet_size: 1000 })?
+        defer { let _ = try client.close() }
+        let id = client.connect(server.local_addr(), 1, 0)?
+        assert (try client.send(id, 0, [1], .Reliable)).err() == .Some(Error.NotConnected)
+        assert (try client.connect(server.local_addr(), 1, 0)).err() == .Some(Error.NoFreePeer)
+        let start = pump(mut client, mut server, 1100)?
+        assert start.b.len() == 1 && start.b[0] is .Connected { .. }
+        let payload = fragment_pattern(1001)
+        assert (try client.send(id, 0, payload, .Reliable)).err() == .Some(Error.PacketTooLarge)
+        assert (try client.send(id, 1, [2], .Reliable)).err() == .Some(Error.InvalidChannel)
+        client.send(id, 0, payload[0..1000], .Reliable)?
+        let got = pump(mut client, mut server, 1600)?
+        assert got.b.len() == 1 && received_payloads(got.b, 0) == [payload[0..1000].to_vec()]
+    }
+}
+
+@tag("sim", "native")
+test "A8 through Host: source edits after send do not reach the wire" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        sim_start()
+        let server = Host.open(sim_addr(40001), Config { peer_count: 1 })?
+        defer { let _ = try server.close() }
+        let client = Host.open(sim_addr(40002), Config { peer_count: 1 })?
+        defer { let _ = try client.close() }
+        let (id, _) = connect_hosts(mut client, mut server, 1)?
+        let source = fragment_pattern(5000)
+        client.send(id, 0, source, .Reliable)?
+        source[0] = 0
+        source[4096] = 0
+        source.clear()
+        let got = pump(mut client, mut server, 1600)?
+        assert got.b.len() == 1 && received_payloads(got.b, 0) == [fragment_pattern(5000)]
+    }
+}
+
+@tag("sim", "native")
+test "clock wrap through Host: connect, 80000 bytes and disconnect across 2^32 ms" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        std.sim.Env.advance_ns((0xFFFF_FFFFu64 - 1500) * 1_000_000)
+        std.sim.Env.set_net_faults(std.sim.NetFaults { base_delay_ns: 20_000_000 })
+        let server = Host.open(sim_addr(40001), Config { peer_count: 1 })?
+        defer { let _ = try server.close() }
+        let client = Host.open(sim_addr(40002), Config { peer_count: 1 })?
+        defer { let _ = try client.close() }
+        let start = host_now_ms()
+        let (id, remote) = connect_hosts(mut client, mut server, 1)?
+        let quiet = pump(mut client, mut server, start.wrapping_add(1490))?
+        assert quiet.a.is_empty() && quiet.b.is_empty()
+        // The first fragments leave before wrap and arrive after it.
+        let payload = fragment_pattern(80000)
+        client.send(id, 0, payload, .Reliable)?
+        client.ping(id)?
+        let got = pump(mut client, mut server, start.wrapping_add(2500))?
+        assert got.a.is_empty() && got.b.len() == 1
+        let .Received { peer, bytes, channel: 0, delivery: .Reliable } = got.b[0] else { assert false }
+        assert peer == remote && bytes == payload
+        client.disconnect(id, 7)?
+        let end = pump(mut client, mut server, start.wrapping_add(2700))?
+        assert end.a.len() == 1 && end.a[0] is .Disconnected { reason: .Local, data: 0, .. }
+        assert end.b.len() == 1 && end.b[0] is .Disconnected { reason: .Remote, data: 7, .. }
+        assert start == 0xFFFF_FFFFu32 - 1500 && host_now_ms() == 1199
+    }
+}
+
+priv fn xor_send(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64
+    needs { std.sys.Net } fails { std.sys.IoError }
+{
+    let encoded = bytes.to_vec()
+    for i in 0..encoded.len() { encoded[i] = encoded[i] ^ 0x5A }
+    std.sys.Net.send_to(fd, addr, encoded)?
+}
+
+priv layer XorNet(
+    move sent: std.sync.Shared<std.sync.Atomic<u64>>,
+    move received: std.sync.Shared<std.sync.Atomic<u64>>,
+): std.sys.Net needs { std.sys.Net } {
+    fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        let n = xor_send(fd, addr, bytes)?
+        let _ = sent.with() { count => count.fetch_add(1, .Relaxed) }
+        n
+    }
+
+    fn recv_from(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } {
+        let start = into.len()
+        let info = std.sys.Net.recv_from(fd, mut into, max)?
+        for i in start..into.len() { into.set(i, into.byte(i) ^ 0x5A) }
+        let _ = received.with() { count => count.fetch_add(1, .Relaxed) }
+        info
+    }
+    ..
+}
+
+priv layer XorSendOnly: std.sys.Net needs { std.sys.Net } {
+    fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        xor_send(fd, addr, bytes)?
+    }
+    ..
+}
+
+@tag("sim", "native")
+test "a wrapper layer on std.sys.Net sees every datagram" {
+    let sent = std.sync.Shared.new_atomic(0u64)
+    defer std.sync.Shared.release_atomic(move sent)
+    let received = std.sync.Shared.new_atomic(0u64)
+    defer std.sync.Shared.release_atomic(move received)
+    provide {
+        std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore,
+        std.sim.NetEnv, std.sim.SimRandom, XorNet(sent.share(), received.share()),
+    } {
+        sim_start()
+        let server = Host.open(sim_addr(40001), Config { peer_count: 1 })?
+        defer { let _ = try server.close() }
+        let client = Host.open(sim_addr(40002), Config { peer_count: 1 })?
+        defer { let _ = try client.close() }
+        let (id, _) = connect_hosts(mut client, mut server, 1)?
+        let payload = fragment_pattern(5000)
+        client.send(id, 0, payload, .Reliable)?
+        let got = pump(mut client, mut server, 1600)?
+        assert received_payloads(got.b, 0) == [payload]
+        let tx = sent.with() { count => count.load(.Relaxed) }
+        let rx = received.with() { count => count.load(.Relaxed) }
+        assert tx == client.stats().sent_datagrams + server.stats().sent_datagrams
+        assert rx == client.stats().received_datagrams + server.stats().received_datagrams
+    }
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, XorSendOnly } {
+        sim_start()
+        let server = Host.open(sim_addr(40001), Config { peer_count: 1 })?
+        defer { let _ = try server.close() }
+        let client = Host.open(sim_addr(40002), Config { peer_count: 1 })?
+        defer { let _ = try client.close() }
+        let _ = client.connect(server.local_addr(), 1, 0)?
+        let got = pump(mut client, mut server, 4000)?
+        assert got.a.is_empty() && got.b.is_empty()
+        assert server.stats().received_datagrams == 3
+    }
+}
