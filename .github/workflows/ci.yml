@@ -28,6 +28,12 @@ jobs:
         run: blood test --engine vm --skip-tag fs,native,sim,live
       - name: Fuzz each target for 20 seconds
         run: blood test --engine vm --fuzz 20s -k fuzz
+      - name: Build the echo examples
+        run: |
+          blood build examples.echo_server.main -o "$RUNNER_TEMP/examples/echo_server"
+          blood build examples.echo_client.main -o "$RUNNER_TEMP/examples/echo_client"
+      - name: Run the echo examples over loopback
+        run: sh examples/smoke.sh "$RUNNER_TEMP/examples"
 
   # macOS and Windows runners cost more Actions minutes on a private repository,
   # so they run on main only.

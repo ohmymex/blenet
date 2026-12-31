@@ -1,6 +1,62 @@
 namespace examples.echo_server
 
-pub fn main() -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("usage: echo_server [PORT]")
-    2
+pub fn main() -> u8
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio }
+{
+    let args = std.os.args()
+    let usage = "usage: echo_server [PORT]"
+    if args.len() > 1 {
+        std.sys.Stdio.eprintln(usage)
+        return 2
+    }
+    let port = try {
+        if args.is_empty() { 7777u16 } else { std.num.parse_u16(args[0])? }
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => {
+            std.sys.Stdio.eprintln(usage)
+            return 2
+        },
+    }
+    try {
+        serve(port)?
+        0
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("echo_server: $path: ${kind.message()}")
+            1
+        },
+        e => {
+            std.sys.Stdio.eprintln("echo_server: $e")
+            1
+        },
+    }
+}
+
+priv fn serve(port: u16)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { blenet.Error, std.sys.IoError }
+{
+    let bind = std.sys.SocketAddr.unspecified(port)
+    let host = blenet.Host.open(bind, blenet.Config { peer_count: 32 })?
+    defer { let _ = try host.close() }
+    std.sys.Stdio.write_out("listening on ${host.local_addr().text()}\n")?
+    loop {
+        match host.service(1000)? {
+            .Some(.Connected { remote, .. }) => {
+                std.sys.Stdio.write_out("connected ${remote.text()}\n")?
+            },
+            .Some(.Received { peer, channel, bytes, delivery }) => {
+                std.sys.Stdio.write_out("received ${bytes.len()} bytes on channel $channel\n")?
+                // Fails when the peer has gone since the packet arrived or the outgoing
+                // queue is full: drop this echo and keep serving the other peers.
+                if (try host.send(peer, channel, bytes, delivery)) is .Err(e) {
+                    std.sys.Stdio.eprintln("echo_server: echo failed: $e")
+                }
+            },
+            .Some(.Disconnected { remote, .. }) => {
+                std.sys.Stdio.write_out("disconnected ${remote.text()}\n")?
+            },
+            _ => {},
+        }
+    }
 }

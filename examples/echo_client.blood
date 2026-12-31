@@ -1,6 +1,65 @@
 namespace examples.echo_client
 
-pub fn main() -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("usage: echo_client HOST PORT MESSAGE")
-    2
+priv struct Timeout { waiting_for: str }
+
+pub fn main() -> u8
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio }
+{
+    let args = std.os.args()
+    let usage = "usage: echo_client IP PORT MESSAGE"
+    if args.len() != 3 {
+        std.sys.Stdio.eprintln(usage)
+        return 2
+    }
+    let server = try {
+        std.sys.SocketAddr.parse_ip(args[0], std.num.parse_u16(args[1])?)?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => {
+            std.sys.Stdio.eprintln(usage)
+            return 2
+        },
+    }
+    try {
+        echo(server, args[2])?
+        0
+    } catch {
+        Timeout { waiting_for } => {
+            std.sys.Stdio.eprintln("echo_client: timed out waiting for $waiting_for")
+            1
+        },
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("echo_client: $path: ${kind.message()}")
+            1
+        },
+        e => {
+            std.sys.Stdio.eprintln("echo_client: $e")
+            1
+        },
+    }
+}
+
+priv fn echo(server: std.sys.SocketAddr, message: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { blenet.Error, std.sys.IoError, Timeout }
+{
+    let bind = std.sys.SocketAddr.unspecified(0)
+    if server.is_v6() { bind = std.sys.SocketAddr.unspecified_v6(0) }
+    let host = blenet.Host.open(bind, blenet.Config { peer_count: 1 })?
+    defer { let _ = try host.close() }
+
+    let peer = host.connect(server, 1, 0)?
+    let .Some(.Connected { .. }) = host.service(5000)? else {
+        fail Timeout { waiting_for: "the connection" }
+    }
+
+    host.send(peer, 0, std.bytes.of_str(message), .Reliable)?
+    let .Some(.Received { bytes, .. }) = host.service(5000)? else {
+        fail Timeout { waiting_for: "the echo" }
+    }
+    std.sys.Stdio.write_out("echo ${std.text.from_utf8_lossy(bytes)}\n")?
+
+    host.disconnect(peer, 0)?
+    let .Some(.Disconnected { .. }) = host.service(3000)? else {
+        fail Timeout { waiting_for: "the disconnect" }
+    }
 }
