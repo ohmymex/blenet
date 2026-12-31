@@ -11,19 +11,6 @@ priv struct SideClocks {
     server_ms: u32 = 0
 }
 
-priv fn parse_decimal(s: str) -> Option<u64> {
-    if s.len() == 0 { return .None }
-    let value: u64 = 0
-    for i in 0..s.len() {
-        let b = s.byte(i)
-        if b < 0x30u8 || b > 0x39u8 { return .None }
-        let digit = (b - 0x30u8).to_u64()
-        if value > (0xFFFFFFFFFFFFFFFFu64 - digit) / 10u64 { return .None }
-        value = value * 10u64 + digit
-    }
-    .Some(value)
-}
-
 priv fn parse_session(text: str) -> Vec<Recorded> fails { std.Malformed } {
     let out: Vec<Recorded> = []
     let line_num: u64 = 0
@@ -42,7 +29,8 @@ priv fn parse_session(text: str) -> Vec<Recorded> fails { std.Malformed } {
         } else {
             fail std.Malformed { at: line_num }
         }
-        let .Some(expected_len) = parse_decimal(fields[4]) else { fail std.Malformed { at: line_num } }
+        let expected_opt: Option<u64> = try std.num.parse_u64(fields[4])
+        let .Some(expected_len) = expected_opt else { fail std.Malformed { at: line_num } }
         let raw = std.bytes.Bytes.new()
         let _ = raw.push_hex_decoded(fields[5])?
         if raw.len() != expected_len { fail std.Malformed { at: line_num } }
@@ -120,6 +108,132 @@ priv fn SideClocks.advance(mut c: SideClocks, from_client: bool, sent_time: Opti
     if from_client { c.client_ms } else { c.server_ms }
 }
 
+priv fn collect_tx(mut out: Vec<Recorded>, from_client: bool, mut tx: TxQueue) {
+    for i in 0..tx.len() {
+        out.push(Recorded { from_client, bytes: tx.datagram(i).to_vec() })
+    }
+    tx.clear()
+}
+
+priv fn service_step(
+    mut engine: Engine,
+    now_ms: u32,
+    remote: std.sys.SocketAddr,
+    incoming: [u8],
+    from_client: bool,
+    mut tx: TxQueue,
+    mut out: Vec<Recorded>,
+) -> Option<Event> {
+    if engine.poll_event() is .Some(ev) { return .Some(move ev) }
+    engine.tick(now_ms, mut tx)
+    collect_tx(mut out, from_client, mut tx)
+    engine.receive(now_ms, remote, incoming)
+    if engine.event_ready() { return engine.poll_event() }
+    engine.tick(now_ms, mut tx)
+    collect_tx(mut out, from_client, mut tx)
+    engine.poll_event()
+}
+
+priv fn echo_server_events(
+    mut server: Engine,
+    move first: Option<Event>,
+    now_ms: u32,
+    mut tx: TxQueue,
+    mut out: Vec<Recorded>,
+) fails { Error } {
+    let ev = move first
+    while ev is .Some(current) {
+        if current is .Received { peer, channel, bytes, delivery } {
+            server.send(peer, channel, bytes, delivery)?
+            server.flush(now_ms, mut tx)
+            collect_tx(mut out, false, mut tx)
+        }
+        ev = server.poll_event()
+    }
+}
+
+priv fn replay_config(peer_count: u64, mode: str, instance_tag: u32) -> Config {
+    let checksum: Checksum = if mode == "plain" { .Off } else { .Crc32 }
+    let compressor: Compressor = if mode == "crc-rc" { .RangeCoder } else { .Off }
+    Config {
+        peer_count,
+        channel_limit: 2,
+        checksum,
+        compressor,
+        instance_tag,
+    }
+}
+
+priv fn replay(mode: str, name: str, recorded: Vec<Recorded>) -> Vec<Recorded> fails { Error, std.Malformed } {
+    let has_crc = mode != "plain"
+    let has_rc = mode == "crc-rc"
+    let connect_id = extract_connect_id(recorded[0].bytes, has_crc, has_rc)?
+    let clocks = seed_clocks(recorded, has_crc)?
+
+    let server = Engine.new(replay_config(32, mode, 1))?
+    let client = Engine.new(replay_config(1, mode, 2))?
+    let cli_addr = fixture_addr(17092)
+    let srv_addr = fixture_addr(17091)
+    let tx = TxQueue.new()
+    let out: Vec<Recorded> = []
+
+    let peer_id = client.connect(clocks.client_ms, srv_addr, 2, 0, connect_id)?
+    client.tick(clocks.client_ms, mut tx)
+    collect_tx(mut out, true, mut tx)
+
+    let delivered: u64 = 0
+    let scenario_sent = false
+    let guard: u64 = 0
+    while delivered < out.len() {
+        guard += 1
+        assert guard <= 256
+        let from_client = out[delivered].from_client
+        let pkt = out[delivered].bytes.clone()
+        delivered += 1
+
+        let next_idx = out.len()
+        if from_client {
+            clocks.server_ms = next_sent_time(recorded, next_idx, false, has_crc, clocks.server_ms)?
+            let ev = service_step(mut server, clocks.server_ms, cli_addr, pkt, false, mut tx, mut out)
+            echo_server_events(mut server, move ev, clocks.server_ms, mut tx, mut out)?
+            // Flush any ACK queued when an immediate Connected event cut service_step short.
+            server.tick(clocks.server_ms, mut tx)
+            collect_tx(mut out, false, mut tx)
+        } else {
+            clocks.client_ms = next_sent_time(recorded, next_idx, true, has_crc, clocks.client_ms)?
+            let ev = service_step(mut client, clocks.client_ms, srv_addr, pkt, true, mut tx, mut out)
+            let _ = ev
+            while client.poll_event() is .Some(_) {}
+            // Flush any queued ACK+PING that an immediate Connected event deferred.
+            client.tick(clocks.client_ms, mut tx)
+            collect_tx(mut out, true, mut tx)
+        }
+
+        if !scenario_sent && out.len() == 4 && name != "handshake" {
+            scenario_sent = true
+            clocks.client_ms = next_sent_time(recorded, 4, true, has_crc, clocks.client_ms)?
+            if name == "reliable_small" {
+                client.send(peer_id, 0, std.bytes.of_str("hello, blenet"), .Reliable)?
+                client.flush(clocks.client_ms, mut tx)
+            } else if name == "unreliable" {
+                client.send(peer_id, 1, std.bytes.of_str("unreliable"), .Unreliable { unreliable_fragments: false })?
+                client.flush(clocks.client_ms, mut tx)
+            } else if name == "unsequenced" {
+                client.send(peer_id, 1, std.bytes.of_str("unsequenced"), .Unsequenced { unreliable_fragments: false })?
+                client.flush(clocks.client_ms, mut tx)
+            } else if name == "ping" {
+                client.ping(peer_id)?
+                client.flush(clocks.client_ms, mut tx)
+            } else if name == "disconnect" {
+                client.disconnect(clocks.client_ms, peer_id, 0x42, mut tx)?
+                client.flush(clocks.client_ms, mut tx)
+            }
+            collect_tx(mut out, true, mut tx)
+        }
+    }
+    out
+}
+
 @tag("fs")
 test "load_session parses all 21 recorded C files" {
     provide { std.sys.SystemFs } {
@@ -180,6 +294,32 @@ test "side clocks advance independently on recorded sessions" {
         }
         assert next_sent_time(recorded, 3, false, false, 0x5b5d)? == 0x5b7e
         assert next_sent_time(recorded, 7, true, false, 0x5b7b)? == 0x5b7b
+    }
+}
+
+@tag("fs")
+test "two engines reproduce non-fragment recorded C sessions byte for byte" {
+    provide { std.sys.SystemFs } {
+        let modes: Vec<str> = ["plain", "crc", "crc-rc"]
+        let names: Vec<str> = [
+            "handshake",
+            "reliable_small",
+            "unreliable",
+            "unsequenced",
+            "ping",
+            "disconnect",
+        ]
+        for mode in modes {
+            for name in names {
+                let recorded = load_session("testdata/enet-1.3.18/$mode/$name.txt")?
+                let produced = replay(mode, name, recorded)?
+                assert produced.len() == recorded.len()
+                for i in 0..recorded.len() {
+                    assert produced[i].from_client == recorded[i].from_client
+                    assert produced[i].bytes == recorded[i].bytes
+                }
+            }
+        }
     }
 }
 
