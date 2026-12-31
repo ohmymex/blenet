@@ -70,5 +70,16 @@ blenet follows `lsalzman/enet` commit `5aa1b68` (2026-12-21, version 1.3.18 plus
 | `enet_protocol_handle_ping` | `protocol.c` | `blenet.handle_ping` | `src/engine/receive.blood` |
 | `enet_protocol_handle_incoming_commands` | `protocol.c` | `blenet.handle_incoming_commands` | `src/engine/receive.blood` |
 | `enet_protocol_receive_incoming_commands` (intercept path) | `protocol.c` | `blenet.Engine.receive` | `src/engine/receive.blood` |
+| `enet_peer_ping` | `peer.c` | `blenet.peer_ping` | `src/engine/tick.blood` |
+| `enet_protocol_remove_sent_unreliable_commands` | `protocol.c` | `blenet.remove_sent_unreliable_commands` | `src/engine/tick.blood` |
+| `enet_protocol_send_acknowledgements` | `protocol.c` | `blenet.send_acknowledgements` | `src/engine/tick.blood` |
+| `enet_protocol_check_timeouts` | `protocol.c` | `blenet.check_timeouts` | `src/engine/tick.blood` |
+| `enet_protocol_check_outgoing_commands` | `protocol.c` | `blenet.check_outgoing_commands` | `src/engine/tick.blood` |
+| `enet_protocol_send_outgoing_commands` | `protocol.c` | `blenet.send_outgoing_commands` | `src/engine/tick.blood` |
+| `enet_host_flush` | `protocol.c` | `blenet.Engine.flush` | `src/engine/tick.blood` |
+| `enet_peer_has_outgoing_commands` | `peer.c` | `blenet.peer_has_outgoing_commands` | `src/engine/disconnect.blood` |
+| `enet_peer_disconnect` | `peer.c` | `blenet.peer_disconnect` | `src/engine/disconnect.blood` |
+| `enet_host_bandwidth_throttle` | `host.c` | `blenet.bandwidth_throttle` | `src/engine/bandwidth.blood` |
+| `enet_host_service` (send phase) | `protocol.c` | `blenet.Engine.tick` | `src/engine/tick.blood` |
 | `ENetHost` (protocol fields) | `include/enet/enet.h` | `blenet.Engine` | `src/engine/engine.blood` |
 | `packetLoss`, `packetLossVariance`, `packetLossEpoch` | `include/enet/enet.h` | Not ported (non-goal) | |

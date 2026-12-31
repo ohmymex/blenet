@@ -1,0 +1,98 @@
+namespace blenet
+
+priv fn shares_bandwidth(state: PeerState) -> bool {
+    state == .Connected || state == .DisconnectLater
+}
+
+@overflow(wrap)
+priv fn throttle_for(bandwidth: u32, total: u32) -> u32 {
+    if total <= bandwidth { return PACKET_THROTTLE_SCALE }
+    bandwidth * PACKET_THROTTLE_SCALE / total
+}
+
+priv fn apply_throttle_limit(mut peer: Peer, limit: u32) {
+    peer.packet_throttle_limit = limit
+    if peer.packet_throttle > limit { peer.packet_throttle = limit }
+    peer.incoming_data_total = 0
+    peer.outgoing_data_total = 0
+}
+
+/// Port of enet_host_bandwidth_throttle (host.c).
+@overflow(wrap)
+priv fn bandwidth_throttle(mut e: Engine, now_ms: u32) {
+    let elapsed = now_ms - e.bandwidth_throttle_epoch
+    if elapsed < BANDWIDTH_THROTTLE_INTERVAL { return }
+    e.bandwidth_throttle_epoch = now_ms
+    let remaining = e.connected_peers.to_u32()
+    if remaining == 0 { return }
+
+    let total = 0xFFFFFFFFu32
+    let bandwidth = 0xFFFFFFFFu32
+    if e.outgoing_bandwidth != 0 {
+        total = 0
+        bandwidth = e.outgoing_bandwidth * elapsed / 1000
+        for peer in e.peers {
+            if shares_bandwidth(peer.state) { total += peer.outgoing_data_total }
+        }
+    }
+
+    let adjust = e.bandwidth_limited_peers > 0
+    while remaining > 0 && adjust {
+        adjust = false
+        let throttle = throttle_for(bandwidth, total)
+        for slot in 0..e.peers.len() {
+            if !shares_bandwidth(e.peers[slot].state) || e.peers[slot].incoming_bandwidth == 0 ||
+               e.peers[slot].outgoing_bandwidth_throttle_epoch == now_ms { continue }
+            let cap = e.peers[slot].incoming_bandwidth * elapsed / 1000
+            let sent = e.peers[slot].outgoing_data_total
+            if throttle * sent / PACKET_THROTTLE_SCALE <= cap { continue }
+            let limit = cap * PACKET_THROTTLE_SCALE / sent
+            if limit == 0 { limit = 1 }
+            apply_throttle_limit(mut e.peers[slot], limit)
+            e.peers[slot].outgoing_bandwidth_throttle_epoch = now_ms
+            adjust = true
+            remaining -= 1
+            bandwidth -= cap
+            total -= cap
+        }
+    }
+    if remaining > 0 {
+        let throttle = throttle_for(bandwidth, total)
+        for slot in 0..e.peers.len() {
+            if !shares_bandwidth(e.peers[slot].state) ||
+               e.peers[slot].outgoing_bandwidth_throttle_epoch == now_ms { continue }
+            apply_throttle_limit(mut e.peers[slot], throttle)
+        }
+    }
+
+    if !e.recalculate_bandwidth_limits { return }
+    e.recalculate_bandwidth_limits = false
+    remaining = e.connected_peers.to_u32()
+    bandwidth = e.incoming_bandwidth
+    let limit: u32 = 0
+    adjust = bandwidth != 0
+    while remaining > 0 && adjust {
+        adjust = false
+        limit = bandwidth / remaining
+        for slot in 0..e.peers.len() {
+            if !shares_bandwidth(e.peers[slot].state) ||
+               e.peers[slot].incoming_bandwidth_throttle_epoch == now_ms { continue }
+            let outgoing = e.peers[slot].outgoing_bandwidth
+            if outgoing > 0 && outgoing >= limit { continue }
+            e.peers[slot].incoming_bandwidth_throttle_epoch = now_ms
+            adjust = true
+            remaining -= 1
+            bandwidth -= outgoing
+        }
+    }
+    for slot in 0..e.peers.len() {
+        if !shares_bandwidth(e.peers[slot].state) { continue }
+        let incoming = if e.peers[slot].incoming_bandwidth_throttle_epoch == now_ms {
+            e.peers[slot].outgoing_bandwidth
+        } else { limit }
+        let command = system_command(blenet.wire.COMMAND_BANDWIDTH_LIMIT, .BandwidthLimit {
+            incoming_bandwidth: incoming, outgoing_bandwidth: e.outgoing_bandwidth,
+        }, true)
+        let _ = queue_outgoing_command(mut e, slot, command, NIL, 0, 0)
+    }
+}

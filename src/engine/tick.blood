@@ -1,0 +1,428 @@
+namespace blenet
+
+priv const BUFFER_MAXIMUM: u64 = 65
+priv const PACKET_THROTTLE_SCALE: u32 = 32
+priv const BANDWIDTH_THROTTLE_INTERVAL: u32 = 1000
+
+priv fn system_command(code: u8, body: blenet.wire.Body, acknowledge: bool) -> blenet.wire.Command {
+    blenet.wire.Command {
+        header: blenet.wire.CommandHeader {
+            command: code,
+            channel_id: blenet.wire.SYSTEM_CHANNEL,
+            acknowledge,
+            unsequenced: !acknowledge,
+            reliable_sequence_number: 0,
+        },
+        body,
+    }
+}
+
+/// Port of enet_peer_ping (peer.c).
+priv fn peer_ping(mut e: Engine, slot: u64) {
+    if e.peers[slot].state != .Connected { return }
+    let command = system_command(blenet.wire.COMMAND_PING, .Ping, true)
+    let _ = queue_outgoing_command(mut e, slot, command, NIL, 0, 0)
+}
+
+pub fn Engine.ping(mut e: Engine, peer: PeerId) fails { Error } {
+    let slot = resolve_peer(e, peer)?
+    peer_ping(mut e, slot)
+}
+
+/// Port of enet_protocol_remove_sent_unreliable_commands (protocol.c).
+priv fn remove_sent_unreliable_commands(mut e: Engine, slot: u64) {
+    if list_is_empty(e.sent_unreliable_commands) { return }
+    while !list_is_empty(e.sent_unreliable_commands) {
+        let index = list_begin(e.sent_unreliable_commands)
+        list_remove(mut e.outgoing_links, mut e.sent_unreliable_commands, index)
+        let packet = e.outgoing[index.to_u64()].packet
+        if packet != NIL { packet_release(mut e, packet) }
+        outgoing_free(mut e, index)
+    }
+    if e.peers[slot].state == .DisconnectLater && !peer_has_outgoing_commands(e, slot) {
+        let data = e.peers[slot].event_data
+        let _ = peer_disconnect(mut e, slot, data)
+    }
+}
+
+/// Port of enet_protocol_send_acknowledgements (protocol.c).
+@overflow(wrap)
+priv fn send_acknowledgements(mut e: Engine, slot: u64) {
+    let size = blenet.wire.command_size(blenet.wire.COMMAND_ACKNOWLEDGE)
+    let used: u64 = 0
+    let count = e.peers[slot].acknowledgements.len()
+    while used < count {
+        if e.command_count >= blenet.wire.MAXIMUM_PACKET_COMMANDS.to_u64() ||
+           e.buffer_count >= BUFFER_MAXIMUM || e.peers[slot].mtu.to_u64() - e.packet_size < size {
+            e.peers[slot].continue_sending = true
+            break
+        }
+        let ack = e.peers[slot].acknowledgements[used]
+        let seq = ack.command.reliable_sequence_number
+        let command = blenet.wire.Command {
+            header: blenet.wire.CommandHeader {
+                command: blenet.wire.COMMAND_ACKNOWLEDGE,
+                channel_id: ack.command.channel_id,
+                reliable_sequence_number: seq,
+                acknowledge: false,
+                unsequenced: false,
+            },
+            body: .Acknowledge { received_reliable_sequence_number: seq, received_sent_time: ack.sent_time },
+        }
+        e.batch.push(BatchItem { command, packet: NIL, offset: 0, length: 0 })
+        e.packet_size += size
+        if ack.command.command == blenet.wire.COMMAND_DISCONNECT {
+            e.peers[slot].disconnect_reason = .Remote
+            dispatch_state(mut e, slot, .Zombie)
+        }
+        e.command_count += 1
+        e.buffer_count += 1
+        used += 1
+    }
+    // The FIFO is a Vec. Shift its remaining suffix once per datagram.
+    for i in used..count {
+        let ack = e.peers[slot].acknowledgements[i]
+        e.peers[slot].acknowledgements[i - used] = ack
+    }
+    e.peers[slot].acknowledgements.truncate(count - used)
+}
+
+/// Port of enet_protocol_check_timeouts (protocol.c).
+@overflow(wrap)
+priv fn check_timeouts(mut e: Engine, slot: u64, immediate: bool) -> bool {
+    let current = list_begin(e.peers[slot].sent_reliable_commands)
+    let position = list_begin(e.peers[slot].outgoing_commands)
+    let send_position = list_begin(e.peers[slot].outgoing_send_reliable_commands)
+    while current != NIL {
+        let index = current
+        let i = index.to_u64()
+        current = e.outgoing_links[i].next
+        let sent = e.outgoing[i].sent_time
+        if time_difference(e.service_time, sent) < e.outgoing[i].round_trip_timeout { continue }
+        if e.peers[slot].earliest_timeout == 0 || time_less(sent, e.peers[slot].earliest_timeout) {
+            e.peers[slot].earliest_timeout = sent
+        }
+        let earliest = e.peers[slot].earliest_timeout
+        let elapsed = time_difference(e.service_time, earliest)
+        let attempts = 1u32 << (e.outgoing[i].send_attempts.to_u32() - 1)
+        if earliest != 0 && (elapsed >= e.peers[slot].timeout_maximum ||
+           (attempts >= e.peers[slot].timeout_limit && elapsed >= e.peers[slot].timeout_minimum)) {
+            notify_disconnect(mut e, slot, immediate, .Timeout)
+            return true
+        }
+
+        e.peers[slot].packets_lost += 1
+        e.outgoing[i].round_trip_timeout *= 2
+        list_remove(mut e.outgoing_links, mut e.peers[slot].sent_reliable_commands, index)
+        if e.outgoing[i].packet != NIL {
+            e.peers[slot].reliable_data_in_transit -= e.outgoing[i].fragment_length.to_u32()
+            list_insert_before(mut e.outgoing_links, mut e.peers[slot].outgoing_send_reliable_commands, send_position, index)
+        } else {
+            list_insert_before(mut e.outgoing_links, mut e.peers[slot].outgoing_commands, position, index)
+        }
+        if current != NIL && current == list_begin(e.peers[slot].sent_reliable_commands) {
+            let next = current.to_u64()
+            e.peers[slot].next_timeout = e.outgoing[next].sent_time + e.outgoing[next].round_trip_timeout
+        }
+    }
+    false
+}
+
+@overflow(wrap)
+priv fn window_blocked(channel: Channel, window: u32) -> bool {
+    let count = RELIABLE_WINDOWS.to_u32()
+    let previous = (window + count - 1) % count
+    if channel.reliable_windows[previous.to_u64()] >= RELIABLE_WINDOW_SIZE { return true }
+    let mask = (1u32 << (FREE_RELIABLE_WINDOWS.to_u32() + 2)) - 1
+    let occupied = (mask << window) | (mask >> (count - window))
+    (channel.used_reliable_windows.to_u32() & occupied) != 0
+}
+
+@overflow(wrap)
+priv fn mark_reliable_sent(mut e: Engine, slot: u64, index: u32, ch: u64, window: u32) {
+    let i = index.to_u64()
+    if ch < e.peers[slot].channels.len() && e.outgoing[i].send_attempts == 0 {
+        e.peers[slot].channels[ch].used_reliable_windows |= (1u32 << window).to_u16()
+        e.peers[slot].channels[ch].reliable_windows[window.to_u64()] += 1
+    }
+    e.outgoing[i].send_attempts += 1
+    if e.outgoing[i].round_trip_timeout == 0 {
+        e.outgoing[i].round_trip_timeout = e.peers[slot].round_trip_time + 4 * e.peers[slot].round_trip_time_variance
+    }
+    if list_is_empty(e.peers[slot].sent_reliable_commands) {
+        e.peers[slot].next_timeout = e.service_time + e.outgoing[i].round_trip_timeout
+    }
+    if e.outgoing[i].packet != NIL {
+        list_remove(mut e.outgoing_links, mut e.peers[slot].outgoing_send_reliable_commands, index)
+    } else {
+        list_remove(mut e.outgoing_links, mut e.peers[slot].outgoing_commands, index)
+    }
+    list_insert_before(mut e.outgoing_links, mut e.peers[slot].sent_reliable_commands, NIL, index)
+    e.outgoing[i].sent_time = e.service_time
+    e.header_flags |= blenet.wire.HEADER_FLAG_SENT_TIME
+    e.peers[slot].reliable_data_in_transit += e.outgoing[i].fragment_length.to_u32()
+}
+
+priv fn drop_unreliable_group(mut e: Engine, slot: u64, first: u32) -> u32 {
+    let seq = e.outgoing[first.to_u64()].reliable_sequence_number
+    let unseq = e.outgoing[first.to_u64()].unreliable_sequence_number
+    let index = first
+    while index != NIL {
+        let i = index.to_u64()
+        let packet = e.outgoing[i].packet
+        if packet == NIL || e.outgoing[i].reliable_sequence_number != seq ||
+           e.outgoing[i].unreliable_sequence_number != unseq { break }
+        let next = e.outgoing_links[i].next
+        packet_release(mut e, packet)
+        list_remove(mut e.outgoing_links, mut e.peers[slot].outgoing_commands, index)
+        outgoing_free(mut e, index)
+        index = next
+    }
+    index
+}
+
+/// Port of enet_protocol_check_outgoing_commands (protocol.c).
+@overflow(wrap)
+priv fn check_outgoing_commands(mut e: Engine, slot: u64) -> bool {
+    let ordinary = list_begin(e.peers[slot].outgoing_commands)
+    let reliable = list_begin(e.peers[slot].outgoing_send_reliable_commands)
+    let window_wrap = false
+    let can_ping = true
+    let mtu = e.peers[slot].mtu
+    while ordinary != NIL || reliable != NIL {
+        let use_reliable = reliable != NIL && (ordinary == NIL ||
+            time_less(e.outgoing[reliable.to_u64()].queue_time, e.outgoing[ordinary.to_u64()].queue_time))
+        let index = if use_reliable { reliable } else { ordinary }
+        let i = index.to_u64()
+        if use_reliable {
+            reliable = e.outgoing_links[i].next
+        } else {
+            ordinary = e.outgoing_links[i].next
+        }
+
+        let header = e.outgoing[i].command.header
+        let packet = e.outgoing[i].packet
+        let length = e.outgoing[i].fragment_length
+        let ch = header.channel_id.to_u64()
+        let seq = e.outgoing[i].reliable_sequence_number.to_u32()
+        let window = seq / RELIABLE_WINDOW_SIZE.to_u32()
+        if header.acknowledge {
+            if ch < e.peers[slot].channels.len() {
+                if window_wrap { continue }
+                if e.outgoing[i].send_attempts == 0 && seq % RELIABLE_WINDOW_SIZE.to_u32() == 0 &&
+                   window_blocked(e.peers[slot].channels[ch], window) {
+                    window_wrap = true
+                    reliable = NIL
+                    continue
+                }
+            }
+            if packet != NIL {
+                let size = e.peers[slot].packet_throttle * e.peers[slot].window_size / PACKET_THROTTLE_SCALE
+                let limit = if size > mtu { size } else { mtu }
+                if e.peers[slot].reliable_data_in_transit + length.to_u32() > limit {
+                    reliable = NIL
+                    continue
+                }
+            }
+            can_ping = false
+        }
+
+        let size = blenet.wire.command_size(header.command)
+        let space = mtu.to_u64() - e.packet_size
+        if e.command_count >= blenet.wire.MAXIMUM_PACKET_COMMANDS.to_u64() ||
+           e.buffer_count + 1 >= BUFFER_MAXIMUM || space < size ||
+           (packet != NIL && space.to_u16() < (size + length.to_u64()).to_u16()) {
+            e.peers[slot].continue_sending = true
+            break
+        }
+
+        if header.acknowledge {
+            mark_reliable_sent(mut e, slot, index, ch, window)
+        } else {
+            if packet != NIL && e.outgoing[i].fragment_offset == 0 {
+                let counter = (e.peers[slot].packet_throttle_counter + 7) % PACKET_THROTTLE_SCALE
+                e.peers[slot].packet_throttle_counter = counter
+                if counter > e.peers[slot].packet_throttle {
+                    ordinary = drop_unreliable_group(mut e, slot, index)
+                    continue
+                }
+            }
+            list_remove(mut e.outgoing_links, mut e.peers[slot].outgoing_commands, index)
+            if packet != NIL {
+                list_insert_before(mut e.outgoing_links, mut e.sent_unreliable_commands, NIL, index)
+            }
+        }
+
+        e.batch.push(BatchItem {
+            command: e.outgoing[i].command, packet, offset: e.outgoing[i].fragment_offset, length,
+        })
+        e.packet_size += size
+        if packet != NIL {
+            e.buffer_count += 1
+            e.packet_size += length.to_u64()
+        } else if !header.acknowledge {
+            outgoing_free(mut e, index)
+        }
+        e.peers[slot].packets_sent += 1
+        e.command_count += 1
+        e.buffer_count += 1
+    }
+    if e.peers[slot].state == .DisconnectLater && !peer_has_outgoing_commands(e, slot) &&
+       list_is_empty(e.sent_unreliable_commands) {
+        let data = e.peers[slot].event_data
+        let _ = peer_disconnect(mut e, slot, data)
+    }
+    can_ping
+}
+
+priv fn append_command(mut out: std.bytes.Bytes, command: blenet.wire.Command, payload: [u8]) {
+    try { blenet.wire.write_command(mut out, command, payload)? } catch {
+        std.Overflow { .. } => {
+            // Each payload fits in one MTU, well below the u16 wire limit.
+            assert false
+        },
+    }
+}
+
+priv fn compress_body(mut e: Engine) -> u64 {
+    e.tx_packed.clear()
+    let limit = e.tx_body.len()
+    let n = match e.config.compressor {
+        .Off => 0u64,
+        .RangeCoder => {
+            let .Some(rc) = std.mem.replace(mut e.range_coder, .None) else { assert false }
+            let written = rc.compress(e.tx_body.view_of(), limit, mut e.tx_packed)
+            e.range_coder = .Some(move rc)
+            written
+        },
+        .Custom { compress, .. } => compress(e.tx_body.view_of(), limit, mut e.tx_packed),
+    }
+    if n < limit && n <= e.tx_packed.len() { n } else { 0 }
+}
+
+@overflow(wrap)
+priv fn emit_datagram(mut e: Engine, slot: u64, mut tx: TxQueue) {
+    e.tx_body.clear()
+    for item in e.batch {
+        if item.packet == NIL {
+            append_command(mut e.tx_body, item.command, [])
+        } else {
+            let start = item.offset.to_u64()
+            let end = start + item.length.to_u64()
+            append_command(mut e.tx_body, item.command, e.packets[item.packet.to_u64()].data[start..end])
+        }
+    }
+
+    let sent_time: Option<u16> = if (e.header_flags & blenet.wire.HEADER_FLAG_SENT_TIME) != 0 {
+        .Some(e.service_time.to_u16())
+    } else { .None }
+    let packed = compress_body(mut e)
+    if packed > 0 { e.header_flags |= blenet.wire.HEADER_FLAG_COMPRESSED }
+    let peer_id = e.peers[slot].outgoing_peer_id
+    let assigned = peer_id < blenet.wire.MAXIMUM_PEER_ID
+    let session = if assigned { e.peers[slot].outgoing_session_id } else { 0u8 }
+    e.header_flags |= session.to_u16() << blenet.wire.HEADER_SESSION_SHIFT
+    e.tx_datagram.clear()
+    blenet.wire.write_header(mut e.tx_datagram, blenet.wire.Header {
+        peer_id, session, sent_time, compressed: packed > 0,
+    })
+
+    // ENet checksums the final header and the uncompressed command stream.
+    if !(e.config.checksum is .Off) {
+        let offset = e.tx_datagram.len()
+        e.tx_datagram.push_u32_le(if assigned { e.peers[slot].connect_id } else { 0u32 })
+        e.tx_datagram.push_bytes(e.tx_body.view_of())
+        let checksum = compute_checksum(e.config.checksum, e.tx_datagram.view_of())
+        e.tx_datagram.put_u32_be(offset, checksum)
+        if packed > 0 { e.tx_datagram.truncate(offset + 4) }
+    } else if packed == 0 {
+        e.tx_datagram.push_bytes(e.tx_body.view_of())
+    }
+    if packed > 0 {
+        e.tx_datagram.push_bytes(e.tx_packed.view_range(0, packed))
+        e.buffer_count = 2
+    }
+
+    e.peers[slot].last_send_time = e.service_time
+    tx_push(mut tx, e.peers[slot].address, e.tx_datagram.view_of())
+    remove_sent_unreliable_commands(mut e, slot)
+    e.total_sent_data += e.tx_datagram.len()
+    e.total_sent_packets += 1
+}
+
+/// Port of enet_protocol_send_outgoing_commands (protocol.c).
+@overflow(wrap)
+priv fn send_outgoing_commands(mut e: Engine, mut tx: TxQueue, immediate: bool, check_for_timeouts: bool) -> bool {
+    let pass: u64 = 0
+    let continue_sending: u64 = 0
+    while pass <= continue_sending {
+        for slot in 0..e.peers.len() {
+            let state = e.peers[slot].state
+            if state == .Disconnected || state == .Zombie || (pass > 0 && !e.peers[slot].continue_sending) {
+                continue
+            }
+            e.peers[slot].continue_sending = false
+            e.header_flags = 0
+            e.command_count = 0
+            e.batch.clear()
+            e.buffer_count = 1
+            e.packet_size = HEADER_SIZE.to_u64()
+            if !e.peers[slot].acknowledgements.is_empty() { send_acknowledgements(mut e, slot) }
+            if check_for_timeouts && !list_is_empty(e.peers[slot].sent_reliable_commands) &&
+               time_greater_equal(e.service_time, e.peers[slot].next_timeout) {
+                let events = e.ready.len()
+                if check_timeouts(mut e, slot, immediate) {
+                    if immediate && e.ready.len() > events { return true }
+                    continue
+                }
+            }
+            let empty = list_is_empty(e.peers[slot].outgoing_commands) &&
+                        list_is_empty(e.peers[slot].outgoing_send_reliable_commands)
+            if (empty || check_outgoing_commands(mut e, slot)) &&
+               list_is_empty(e.peers[slot].sent_reliable_commands) &&
+               time_difference(e.service_time, e.peers[slot].last_receive_time) >= e.peers[slot].ping_interval &&
+               e.peers[slot].mtu.to_u64() - e.packet_size >= blenet.wire.command_size(blenet.wire.COMMAND_PING) {
+                peer_ping(mut e, slot)
+                let _ = check_outgoing_commands(mut e, slot)
+            }
+            if e.command_count > 0 { emit_datagram(mut e, slot, mut tx) }
+            if e.peers[slot].continue_sending { continue_sending = pass + 1 }
+        }
+        pass += 1
+    }
+    false
+}
+
+/// Runs the send phase of enet_host_service, stopping at the first timeout event.
+pub fn Engine.tick(mut e: Engine, now_ms: u32, mut tx: TxQueue) {
+    e.service_time = now_ms
+    if time_difference(now_ms, e.bandwidth_throttle_epoch) >= BANDWIDTH_THROTTLE_INTERVAL {
+        bandwidth_throttle(mut e, now_ms)
+    }
+    let stopped = send_outgoing_commands(mut e, mut tx, true, true)
+    e.flush_needed = stopped
+}
+
+/// Port of enet_host_flush (protocol.c).
+pub fn Engine.flush(mut e: Engine, now_ms: u32, mut tx: TxQueue) {
+    e.service_time = now_ms
+    let _ = send_outgoing_commands(mut e, mut tx, false, false)
+    e.flush_needed = false
+}
+
+@overflow(wrap)
+pub fn Engine.next_deadline(e: Engine, now_ms: u32) -> Option<u32> {
+    if e.flush_needed { return .Some(now_ms) }
+    let next: Option<u32> = .None
+    if e.connected_peers > 0 { next = .Some(e.bandwidth_throttle_epoch + BANDWIDTH_THROTTLE_INTERVAL) }
+    for peer in e.peers {
+        let due = if !list_is_empty(peer.sent_reliable_commands) {
+            peer.next_timeout
+        } else if peer.state == .Connected {
+            peer.last_receive_time + peer.ping_interval
+        } else { continue }
+        if next is .Some(current) && !time_less(due, current) { continue }
+        next = .Some(due)
+    }
+    next
+}
