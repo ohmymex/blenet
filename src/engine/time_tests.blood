@@ -1,0 +1,23 @@
+namespace blenet
+
+test "time helpers follow ENET_TIME macros across the u32 wrap" {
+    assert time_less(0xFFFFFFF0, 0x10)
+    assert !time_less(0x10, 0xFFFFFFF0)
+    assert time_greater(0, 0xFFFFFFFF)
+    assert time_less_equal(0xFFFFFFFF, 0)
+    assert !time_greater_equal(0xFFFFFFFF, 0)
+    assert time_difference(0x10, 0xFFFFFFF0) == 0x20
+    assert time_difference(0xFFFFFFF0, 0x10) == 0x20
+    assert time_difference(5000, 1000) == 4000
+    assert time_difference(1000, 5000) == 4000
+    assert time_greater_equal(1000, 1000)
+    assert time_less_equal(0, 0)
+    assert !time_greater(0, 0)
+}
+
+test "time comparison flips at exactly one day like ENet" {
+    assert !time_less(86399999, 0)
+    assert time_less(86400000, 0)
+    assert time_greater(0, 86400000)
+    assert time_difference(86400000, 0) == 4208567296
+}

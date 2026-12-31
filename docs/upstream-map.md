@@ -20,3 +20,8 @@ blenet follows `lsalzman/enet` commit `5aa1b68` (2026-12-21, version 1.3.18 plus
 | `enet_range_coder_decompress` | `compress.c` | `blenet.compress.RangeCoder.decompress` | `src/compress/range_coder.blood` |
 | `enet_crc32` | `packet.c:142-161` | `blenet.crc32`, `Crc32.new`, `Crc32.update`, `Crc32.finish` | `src/crc32.blood` |
 | `crcTable` | `packet.c:106-140` | `CRC_TABLE` | `src/crc32.blood` |
+| `ENET_TIME_LESS` | `include/enet/time.h` | `blenet.time_less` | `src/engine/time.blood` |
+| `ENET_TIME_GREATER` | `include/enet/time.h` | `blenet.time_greater` | `src/engine/time.blood` |
+| `ENET_TIME_LESS_EQUAL` | `include/enet/time.h` | `blenet.time_less_equal` | `src/engine/time.blood` |
+| `ENET_TIME_GREATER_EQUAL` | `include/enet/time.h` | `blenet.time_greater_equal` | `src/engine/time.blood` |
+| `ENET_TIME_DIFFERENCE` | `include/enet/time.h` | `blenet.time_difference` | `src/engine/time.blood` |
