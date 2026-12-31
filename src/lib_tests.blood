@@ -1,0 +1,6 @@
+namespace blenet
+
+test "upstream pin is recorded" {
+    assert blenet.UPSTREAM_REPO == "lsalzman/enet"
+    assert blenet.UPSTREAM_COMMIT == "5aa1b68"
+}

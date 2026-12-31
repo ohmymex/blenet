@@ -1,0 +1,9 @@
+Package {
+    name: "blenet"
+    version: "0.1.0"
+    toolchain: "0.0.28"
+    src: "src"
+    caps: [.Net, .Clock, .Random]
+    test_caps: [.Fs]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}
