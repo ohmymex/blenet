@@ -1,0 +1,54 @@
+namespace bench
+
+pub fn bench_handshake(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    while b.step() {
+        let p = pair_new(1, 1)
+        let ids = pair_connect(mut p, 1, 1000)
+        acc = acc.wrapping_add(ids[0].index().to_u64() + p.server.stats().connected_peers)
+    }
+    acc
+}
+
+pub fn bench_reliable_small_x100(mut b: std.perf.Bencher) -> u64 {
+    let p = pair_new(1, 1)
+    let ids = pair_connect(mut p, 1, 1000)
+    let peer = ids[0]
+    let payload: Vec<u8> = Vec.filled(32, 0x5Au8)
+    let acc: u64 = 0
+    while b.step() {
+        for _ in 0u64..100 {
+            let .Ok(_) = try p.client.send(peer, 0, payload, .Reliable) else { assert false }
+        }
+        acc = acc.wrapping_add(pair_pump(mut p, 1000))
+    }
+    acc
+}
+
+pub fn bench_reliable_80000(mut b: std.perf.Bencher) -> u64 {
+    let p = pair_new(1, 1)
+    let ids = pair_connect(mut p, 1, 1000)
+    let peer = ids[0]
+    let payload: Vec<u8> = Vec.filled(80000, 0x3Cu8)
+    let acc: u64 = 0
+    while b.step() {
+        let .Ok(_) = try p.client.send(peer, 0, payload, .Reliable) else { assert false }
+        acc = acc.wrapping_add(pair_pump(mut p, 1000))
+    }
+    acc
+}
+
+pub fn bench_unreliable_1000_peers(mut b: std.perf.Bencher) -> u64 {
+    let p = pair_new(1000, 1000)
+    let ids = pair_connect(mut p, 1000, 1000)
+    let payload: Vec<u8> = Vec.filled(16, 0x7Eu8)
+    let delivery = blenet.Delivery.Unreliable { unreliable_fragments: false }
+    let acc: u64 = 0
+    while b.step() {
+        for peer in ids {
+            let .Ok(_) = try p.client.send(peer, 0, payload, delivery) else { assert false }
+        }
+        acc = acc.wrapping_add(pair_pump(mut p, 1000))
+    }
+    acc
+}
