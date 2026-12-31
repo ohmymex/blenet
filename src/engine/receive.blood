@@ -152,6 +152,14 @@ priv fn process_incoming_body(
                 let .Some(slot) = slot_opt else { break }
                 handle_send_unreliable_fragment(mut e, slot, cmd, body[f.payload.offset..f.payload.offset + f.payload.len])
             },
+            .BandwidthLimit { .. } => {
+                let .Some(slot) = slot_opt else { break }
+                handle_bandwidth_limit(mut e, slot, cmd)
+            },
+            .ThrottleConfigure { .. } => {
+                let .Some(slot) = slot_opt else { break }
+                handle_throttle_configure(mut e, slot, cmd)
+            },
             _ => Handled.Stop,
         }
         if handled is .Stop { break }
