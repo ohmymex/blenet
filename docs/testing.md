@@ -139,3 +139,5 @@ sh tools/ci/fetch-check.sh "file://$PWD" --rev "$(git rev-parse HEAD)"
 ```
 
 The script writes a consumer package to a temporary directory and runs `blood pkg lock` and `blood check` there. The consumer depends on `Dep { name: "blenet", source: .Git { url: URL, rev: SHA }, caps: [.Net, .Clock, .Random] }` and reads `blenet.UPSTREAM_COMMIT`. Use `--tag TAG` instead of `--rev SHA` for a release tag. Run it after changing `workspace.blood` or `package.blood`: a consumer reads the root `package.blood` as the library, and only a fetch from outside the workspace shows that it still loads. On 2026-12-31 it passed against a `file://` URL at commit `5cd7694`, the first workspace commit.
+
+On 2026-12-31, `sh tools/ci/fetch-check.sh https://github.com/ohmymex/blenet --rev b798531557625604535699fcdcf055637be79fac` passed on macOS arm64 with Blood 0.0.28 (the repository was private, so `gh auth setup-git` supplied the credentials): the consumer locked one dependency and `blood check` passed.
