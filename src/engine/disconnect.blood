@@ -1,0 +1,29 @@
+namespace blenet
+
+/// Port of enet_peer_has_outgoing_commands (peer.c).
+priv fn peer_has_outgoing_commands(e: Engine, slot: u64) -> bool {
+    !list_is_empty(e.peers[slot].outgoing_commands) ||
+    !list_is_empty(e.peers[slot].outgoing_send_reliable_commands) ||
+    !list_is_empty(e.peers[slot].sent_reliable_commands)
+}
+
+/// Port of enet_peer_disconnect (peer.c).
+priv fn peer_disconnect(mut e: Engine, slot: u64, data: u32) -> bool {
+    let state = e.peers[slot].state
+    if state == .Disconnecting || state == .Disconnected ||
+       state == .AcknowledgingDisconnect || state == .Zombie {
+        return false
+    }
+
+    peer_reset_queues(mut e, slot)
+    let connected = state == .Connected || state == .DisconnectLater
+    let command = system_command(blenet.wire.COMMAND_DISCONNECT, .Disconnect { data }, connected)
+    let _ = queue_outgoing_command(mut e, slot, command, NIL, 0, 0)
+    if connected {
+        peer_on_disconnect(mut e, slot)
+        e.peers[slot].state = .Disconnecting
+        return false
+    }
+    // Only the caller holds the TxQueue needed to flush before resetting the slot.
+    true
+}

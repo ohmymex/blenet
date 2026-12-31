@@ -1,0 +1,400 @@
+namespace blenet
+
+test "acks go first and reliable commands set the sent time" {
+    let e = Engine.new(Config { peer_count: 1, instance_tag: 1 })?
+    let id = fixture_connect(mut e, 0, fixture_addr(9000), 2, 0)
+    fixture_queue_ack(mut e, 0, 0, 7, 0x1234)
+    e.send(id, 0, [1, 2, 3], .Reliable)?
+    let tx = TxQueue.new()
+    e.tick(5000, mut tx)
+    let d = fixture_decode(tx.datagram(0), false)
+    assert d.header.sent_time == .Some(5000)
+    assert d.commands.len() == 2
+    assert d.commands[0].body == .Acknowledge { received_reliable_sequence_number: 7, received_sent_time: 0x1234 }
+    assert d.commands[1].header.command == blenet.wire.COMMAND_SEND_RELIABLE
+}
+
+test "retransmits at 0, 0.5, 1.5, 3.5, 7.5 and 15.5 s, then times out at 31.5 s without a datagram" {
+    let e = Engine.new(Config { peer_count: 1, instance_tag: 1 })?
+    let id = fixture_connect(mut e, 0, fixture_addr(9000), 1, 0)
+    e.send(id, 0, [7], .Reliable)?
+    let d = drive_until_event(mut e, 10000)
+    assert d.sends == [10000, 10500, 11500, 13500, 17500, 25500]
+    assert d.now == 41500
+    assert d.event is .Some(.Disconnected { reason: .Timeout, data: 0, .. })
+    assert (try e.peer_info(id)).err() == .Some(Error.StalePeer)
+}
+
+test "datagrams without reliable commands have a two-byte header" {
+    let e = Engine.new(Config { peer_count: 1 })?
+    let _ = fixture_connect(mut e, 0, fixture_addr(9000), 2, 0)
+    e.peers[0].last_receive_time = 1000
+    fixture_queue_ack(mut e, 0, 0, 7, 123)
+    fixture_queue_ack(mut e, 0, 1, 8, 124)
+    let tx = TxQueue.new()
+    e.tick(1000, mut tx)
+    assert tx.len() == 1 && tx.datagram(0).len() == 18
+    let d = fixture_decode(tx.datagram(0), false)
+    assert d.header.sent_time.is_none()
+    assert d.commands[1].header.channel_id == 1
+    assert d.commands[1].header.reliable_sequence_number == 8
+    assert e.peers[0].acknowledgements.is_empty()
+    assert e.stats().sent_datagrams == 1 && e.stats().sent_bytes == 18
+}
+
+test "more than 32 commands continue in a second datagram" {
+    let e = Engine.new(Config { peer_count: 1 })?
+    let id = fixture_connect(mut e, 0, fixture_addr(9000), 1, 0)
+    e.peers[0].last_receive_time = 1000
+    for i in 0..40 {
+        e.send(id, 0, [i.to_u8()], .Unreliable { unreliable_fragments: false })?
+    }
+    let tx = TxQueue.new()
+    e.tick(1000, mut tx)
+    assert tx.len() == 2
+    let a = fixture_decode(tx.datagram(0), false)
+    let b = fixture_decode(tx.datagram(1), false)
+    assert a.commands.len() == 32 && b.commands.len() == 8
+    assert a.payloads[31] == [31] && b.payloads[0] == [32]
+    assert e.queued_bytes == 0 && e.outgoing_free.len() == 40
+}
+
+test "mtu limits packing" {
+    let e = Engine.new(Config { peer_count: 1 })?
+    let id = fixture_connect(mut e, 0, fixture_addr(9000), 1, 0)
+    let bytes = Vec.filled(1000, 42u8)
+    for _ in 0..3 { e.send(id, 0, bytes, .Reliable)? }
+    let tx = TxQueue.new()
+    e.tick(5000, mut tx)
+    assert tx.len() == 3
+    for i in 0..3 {
+        assert tx.datagram(i).len() == 1010
+        let d = fixture_decode(tx.datagram(i), false)
+        assert d.commands[0].header.reliable_sequence_number == i.to_u16() + 1
+    }
+    assert e.peers[0].reliable_data_in_transit == 3000
+}
+
+test "reliable window stall follows the 10-window rule" {
+    let e = Engine.new(Config { peer_count: 1 })?
+    let id = fixture_connect(mut e, 0, fixture_addr(9000), 1, 0)
+    let tx = TxQueue.new()
+    e.send(id, 0, [1], .Reliable)?
+    e.tick(1000, mut tx)
+    assert e.peers[0].channels[0].used_reliable_windows == 1
+    e.peers[0].channels[0].outgoing_reliable_sequence_number = 24575
+    e.send(id, 0, [2], .Reliable)?
+    e.peers[0].channels[0].outgoing_reliable_sequence_number = 28671
+    e.send(id, 0, [3], .Reliable)?
+    e.send(id, 0, [4], .Unreliable { unreliable_fragments: false })?
+    tx.clear()
+    e.tick(1001, mut tx)
+    assert tx.len() == 1
+    let d = fixture_decode(tx.datagram(0), false)
+    assert d.commands.len() == 2
+    assert d.commands[0].header.reliable_sequence_number == 24576
+    assert d.commands[1].body is .SendUnreliable { .. }
+    assert d.payloads[1] == [4]
+    let head = e.peers[0].outgoing_send_reliable_commands.head
+    assert head != NIL && e.outgoing[head.to_u64()].reliable_sequence_number == 28672
+    assert e.next_deadline(1001) == .Some(1500)
+}
+
+test "a full previous window stalls the next one" {
+    let e = Engine.new(Config { peer_count: 1 })?
+    let id = fixture_connect(mut e, 0, fixture_addr(9000), 1, 0)
+    e.peers[0].last_receive_time = 1000
+    e.peers[0].channels[0].outgoing_reliable_sequence_number = 4095
+    e.peers[0].channels[0].reliable_windows[0] = 4096
+    e.send(id, 0, [5], .Reliable)?
+    let tx = TxQueue.new()
+    e.tick(1000, mut tx)
+    assert tx.len() == 0
+    assert !list_is_empty(e.peers[0].outgoing_send_reliable_commands)
+    assert e.next_deadline(1000) == .Some(1500)
+}
+
+test "throttle window caps reliable data in transit" {
+    let e = Engine.new(Config { peer_count: 1 })?
+    let id = fixture_connect(mut e, 0, fixture_addr(9000), 1, 0)
+    e.peers[0].window_size = 4096
+    let chunk = Vec.filled(1000, 3u8)
+    for _ in 0..5 { e.send(id, 0, chunk, .Reliable)? }
+    e.send(id, 0, [9], .Unreliable { unreliable_fragments: false })?
+    let tx = TxQueue.new()
+    e.tick(1000, mut tx)
+    assert tx.len() == 4 && e.peers[0].reliable_data_in_transit == 4000
+    let d = fixture_decode(tx.datagram(3), false)
+    assert d.commands.len() == 2 && d.payloads[1] == [9]
+    assert !list_is_empty(e.peers[0].outgoing_send_reliable_commands)
+    assert e.queued_bytes == 5000
+}
+
+test "packet throttle drops unreliable packets by the counter step of 7" {
+    let e = Engine.new(Config { peer_count: 1 })?
+    let id = fixture_connect(mut e, 0, fixture_addr(9000), 1, 0)
+    e.peers[0].last_receive_time = 1000
+    e.peers[0].packet_throttle = 16
+    for i in 0..8 { e.send(id, 0, [i.to_u8()], .Unreliable { unreliable_fragments: false })? }
+    let tx = TxQueue.new()
+    e.tick(1000, mut tx)
+    assert tx.len() == 1
+    let d = fixture_decode(tx.datagram(0), false)
+    assert d.payloads == [[0], [1], [4], [5]]
+    assert e.queued_bytes == 0
+    tx.clear()
+    e.peers[0].packet_throttle = 0
+    let bytes = Vec.filled(5000, 1u8)
+    e.send(id, 0, bytes, .Unreliable { unreliable_fragments: true })?
+    e.send(id, 0, [4], .Unreliable { unreliable_fragments: false })?
+    e.tick(1001, mut tx)
+    assert tx.len() == 0 && e.queued_bytes == 0
+    assert !peer_has_outgoing_commands(e, 0)
+}
+
+test "idle connected peer pings after 500 ms" {
+    let e = Engine.new(Config { peer_count: 1 })?
+    let id = fixture_connect(mut e, 0, fixture_addr(9000), 1, 0)
+    e.peers[0].last_receive_time = 1000
+    let tx = TxQueue.new()
+    e.tick(1499, mut tx)
+    assert tx.len() == 0
+    e.tick(1500, mut tx)
+    let d = fixture_decode(tx.datagram(0), false)
+    assert d.commands.len() == 1 && d.commands[0].body is .Ping
+    assert d.commands[0].header.channel_id == 0xFF && d.commands[0].header.acknowledge
+    assert d.commands[0].header.reliable_sequence_number == 1
+    e.ping(id)?
+    e.flush(1550, mut tx)
+    assert fixture_decode(tx.datagram(1), false).commands[0].header.reliable_sequence_number == 2
+}
+
+test "flush skips timeouts and bandwidth throttle" {
+    let e = Engine.new(Config { peer_count: 1 })?
+    let id = fixture_connect(mut e, 0, fixture_addr(9000), 1, 0)
+    e.send(id, 0, [3], .Reliable)?
+    let tx = TxQueue.new()
+    e.flush(1000, mut tx)
+    tx.clear()
+    e.flush(1501, mut tx)
+    assert tx.len() == 0 && e.bandwidth_throttle_epoch == 0
+    e.tick(1501, mut tx)
+    assert tx.len() == 1 && e.bandwidth_throttle_epoch == 1501
+    assert e.peers[0].packets_lost == 1
+    assert e.peers[0].channels[0].reliable_windows[0] == 1
+}
+
+test "next_deadline reports pending work, timeouts and pings" {
+    let e = Engine.new(Config { peer_count: 1 })?
+    assert e.next_deadline(1000).is_none()
+    let id = fixture_connect(mut e, 0, fixture_addr(9000), 1, 0)
+    let tx = TxQueue.new()
+    e.peers[0].last_receive_time = 1000
+    e.tick(1000, mut tx)
+    assert e.next_deadline(1000) == .Some(1500)
+    e.send(id, 0, [1], .Reliable)?
+    assert e.next_deadline(1010) == .Some(1010)
+    e.tick(1010, mut tx)
+    assert e.next_deadline(1010) == .Some(1510)
+}
+
+test "time going backwards does not trap" {
+    let e = Engine.new(Config { peer_count: 1 })?
+    let id = fixture_connect(mut e, 0, fixture_addr(9000), 1, 0)
+    e.send(id, 0, [3], .Reliable)?
+    let tx = TxQueue.new()
+    e.tick(20000, mut tx)
+    e.tick(19900, mut tx)
+    assert e.next_deadline(19900) == .Some(20500)
+    assert tx.len() == 1 && e.peer_info(id)?.state == .Connected && !e.event_ready()
+}
+
+test "source edits after send do not reach the wire" {
+    let e = Engine.new(Config { peer_count: 1 })?
+    let id = fixture_connect(mut e, 0, fixture_addr(9000), 1, 0)
+    let bytes: Vec<u8> = [1, 2, 3]
+    e.send(id, 0, bytes, .Reliable)?
+    bytes[1] = 99
+    let tx = TxQueue.new()
+    e.tick(1000, mut tx)
+    assert fixture_decode(tx.datagram(0), false).payloads[0] == [1, 2, 3]
+}
+
+test "disconnect later drains before sending DISCONNECT" {
+    let e = Engine.new(Config { peer_count: 1 })?
+    let id = fixture_connect(mut e, 0, fixture_addr(9000), 1, 0)
+    e.send(id, 0, [8], .Unreliable { unreliable_fragments: false })?
+    change_state(mut e, 0, .DisconnectLater)
+    e.peers[0].event_data = 0x42
+    let tx = TxQueue.new()
+    e.tick(1000, mut tx)
+    assert tx.len() == 1 && fixture_decode(tx.datagram(0), false).payloads[0] == [8]
+    assert e.peers[0].state == .Disconnecting && e.queued_bytes == 0
+    e.flush(1001, mut tx)
+    let d = fixture_decode(tx.datagram(1), false)
+    assert d.commands[0].body is .Disconnect { data: 0x42 } && d.commands[0].header.acknowledge
+}
+
+test "tick runs bandwidth throttle at one second even when no peer is connected" {
+    let e = Engine.new(Config { peer_count: 2, outgoing_bandwidth: 10000 })?
+    let tx = TxQueue.new()
+    e.tick(1000, mut tx)
+    assert e.bandwidth_throttle_epoch == 1000
+    for i in 0..2 {
+        let _ = fixture_connect(mut e, i, fixture_addr(9000), 1, 0)
+        e.peers[i].last_receive_time = 1900
+    }
+    e.peers[0].outgoing_data_total = 8000
+    e.peers[1].outgoing_data_total = 12000
+    e.tick(1999, mut tx)
+    assert e.peers[0].packet_throttle == 32 && e.peers[0].outgoing_data_total == 8000
+    e.tick(2000, mut tx)
+    assert e.peers[0].packet_throttle == 16 && e.peers[1].packet_throttle_limit == 16
+    assert e.peers[0].outgoing_data_total == 0 && e.peers[1].outgoing_data_total == 0
+}
+
+test "a timeout stops the pass and leaves the other peer due" {
+    let e = Engine.new(Config { peer_count: 2 })?
+    for i in 0..2 {
+        let id = fixture_connect(mut e, i, fixture_addr(9000), 1, 0)
+        e.set_timeout(id, 1, 1, 500)?
+        e.send(id, 0, [1], .Reliable)?
+    }
+    let tx = TxQueue.new()
+    e.tick(1000, mut tx)
+    tx.clear()
+    e.tick(1500, mut tx)
+    assert tx.len() == 0 && e.next_deadline(1500) == .Some(1500)
+    assert e.poll_event() is .Some(.Disconnected { peer, reason: .Timeout, .. }) && peer.index() == 0
+    assert e.peers[1].state == .Connected
+    e.tick(1500, mut tx)
+    assert e.poll_event() is .Some(.Disconnected { peer, reason: .Timeout, .. }) && peer.index() == 1
+    assert e.next_deadline(1500) == .Some(1500)
+    e.tick(1500, mut tx)
+    assert tx.len() == 0 && e.next_deadline(1500).is_none()
+}
+
+priv fn fixed_checksum(_bytes: [u8]) -> u32 { 0x11223344 }
+
+test "crc32 slot covers header, seed and raw body" {
+    let e = Engine.new(Config { peer_count: 1, checksum: .Crc32 })?
+    let id = fixture_connect(mut e, 0, fixture_addr(9000), 1, 0xAABBCCDD)
+    e.peers[0].outgoing_session_id = 2
+    e.send(id, 0, [1, 2, 3], .Reliable)?
+    let tx = TxQueue.new()
+    e.tick(1000, mut tx)
+    let bytes = tx.datagram(0)
+    let d = fixture_decode(bytes, true)
+    assert d.header.session == 2 && d.payloads[0] == [1, 2, 3]
+    let raw = std.bytes.Bytes.new()
+    raw.push_bytes(bytes[0..4])
+    raw.push_u32_le(0xAABBCCDD)
+    raw.push_bytes(bytes[8..])
+    assert d.checksum == .Some(blenet.crc32(raw.view_of()))
+
+    let client = Engine.new(Config { peer_count: 1, checksum: .Crc32 })?
+    let _ = client.connect(1000, fixture_addr(9000), 1, 0, 0x11223344)?
+    client.tick(1000, mut tx)
+    let packet = tx.datagram(1)
+    raw.clear()
+    raw.push_bytes(packet)
+    raw.put_u32_be(4, 0)
+    assert fixture_decode(packet, true).checksum == .Some(blenet.crc32(raw.view_of()))
+
+    let custom = Engine.new(Config { peer_count: 1, checksum: .Custom(fixed_checksum) })?
+    let _ = fixture_connect(mut custom, 0, fixture_addr(9000), 1, 0)
+    custom.peers[0].last_receive_time = 1000
+    fixture_queue_ack(mut custom, 0, 0, 1, 1000)
+    custom.tick(1020, mut tx)
+    assert tx.datagram(2)[2..6].to_vec() == [0x11, 0x22, 0x33, 0x44]
+}
+
+test "range coder compresses only when smaller" {
+    let e = Engine.new(Config { peer_count: 1, compressor: .RangeCoder, checksum: .Crc32 })?
+    let id = fixture_connect(mut e, 0, fixture_addr(9000), 1, 0x11223344)
+    let zeros = Vec.filled(200, 0u8)
+    e.send(id, 0, zeros, .Reliable)?
+    let tx = TxQueue.new()
+    e.tick(1000, mut tx)
+    let bytes = tx.datagram(0)
+    let d = blenet.wire.read_header(bytes, true)?
+    assert d.header.compressed && d.body_offset == 8
+    let raw = std.bytes.Bytes.new()
+    raw.push_bytes(bytes[0..4])
+    raw.push_u32_le(0x11223344)
+    raw.push_bytes([0x86, 0, 0, 1, 0, 200])
+    raw.push_bytes(zeros)
+    assert d.checksum == .Some(blenet.crc32(raw.view_of()))
+    let rc = blenet.compress.RangeCoder.new()
+    let packed = std.bytes.Bytes.new()
+    let n = rc.compress(raw.view_range(8, raw.len()), 206, mut packed)
+    assert n > 0 && n < 206 && bytes[8..] == packed.view_of()
+
+    let r = Rng { state: 7 }
+    let random: Vec<u8> = []
+    for _ in 0..50 { random.push(rng_next(mut r).to_u8()) }
+    e.send(id, 0, random, .Reliable)?
+    e.tick(1001, mut tx)
+    let second = fixture_decode(tx.datagram(1), true)
+    assert !second.header.compressed && second.payloads[0] == random
+}
+
+priv fn oversized_compress(_input: [u8], limit: u64, mut out: std.bytes.Bytes) -> u64 {
+    out.push_byte(1)
+    limit + 10
+}
+
+test "custom compress returning more than the limit sends raw" {
+    let e = Engine.new(Config {
+        peer_count: 1,
+        compressor: .Custom { compress: oversized_compress, decompress: fake_inflate_too_big },
+    })?
+    let id = fixture_connect(mut e, 0, fixture_addr(9000), 1, 0)
+    e.send(id, 0, [1, 2], .Reliable)?
+    let tx = TxQueue.new()
+    e.tick(1000, mut tx)
+    let d = fixture_decode(tx.datagram(0), false)
+    assert !d.header.compressed && d.payloads[0] == [1, 2]
+}
+
+test "acknowledgements keep their order across batches and finish a remote disconnect" {
+    let e = Engine.new(Config { peer_count: 1 })?
+    let _ = fixture_connect(mut e, 0, fixture_addr(9000), 1, 0)
+    change_state(mut e, 0, .AcknowledgingDisconnect)
+    e.peers[0].event_data = 42
+    for i in 0..33 { fixture_queue_ack(mut e, 0, 0xFF, i.to_u16(), 1000) }
+    e.peers[0].acknowledgements[32].command.command = blenet.wire.COMMAND_DISCONNECT
+    let tx = TxQueue.new()
+    e.tick(1001, mut tx)
+    assert tx.len() == 2
+    let first = fixture_decode(tx.datagram(0), false)
+    let last = fixture_decode(tx.datagram(1), false)
+    assert first.commands.len() == 32 && last.commands.len() == 1
+    for i in 0..32 { assert first.commands[i].header.reliable_sequence_number == i.to_u16() }
+    assert last.commands[0].header.reliable_sequence_number == 32
+    assert e.peers[0].state == .Zombie
+    assert e.poll_event() is .Some(.Disconnected { reason: .Remote, data: 42, .. })
+}
+
+test "tick respects each peer's bandwidth cap before dividing the remainder" {
+    let e = Engine.new(Config { peer_count: 2, incoming_bandwidth: 30000, outgoing_bandwidth: 10000 })?
+    e.peers[0].incoming_bandwidth = 3000
+    e.peers[0].outgoing_bandwidth = 5000
+    e.peers[1].outgoing_bandwidth = 40000
+    for i in 0..2 {
+        let id = fixture_connect(mut e, i, fixture_addr(9000), 1, 0)
+        e.set_ping_interval(id, 3000)?
+    }
+    e.peers[0].outgoing_data_total = 8000
+    e.peers[1].outgoing_data_total = 12000
+    e.recalculate_bandwidth_limits = true
+    let tx = TxQueue.new()
+    e.tick(1000, mut tx)
+    assert tx.len() == 2
+    assert e.peers[0].packet_throttle_limit == 12
+    assert e.peers[1].packet_throttle_limit == 13
+    let a = fixture_decode(tx.datagram(0), false)
+    let b = fixture_decode(tx.datagram(1), false)
+    assert a.commands[0].body is .BandwidthLimit { incoming_bandwidth: 5000, outgoing_bandwidth: 10000 }
+    assert b.commands[0].body is .BandwidthLimit { incoming_bandwidth: 25000, outgoing_bandwidth: 10000 }
+}

@@ -80,3 +80,28 @@ priv fn fixture_datagram(
     }
     out.into_vec()
 }
+
+priv struct Drive {
+    sends: Vec<u32>
+    now: u32
+    event: Option<Event>
+}
+
+priv fn drive_until_event(mut e: Engine, start_ms: u32) -> Drive {
+    let tx = TxQueue.new()
+    let d = Drive { sends: [], now: start_ms, event: .None }
+    let steps: u64 = 0
+    while d.event.is_none() {
+        steps += 1
+        assert steps <= 100000
+        tx.clear()
+        e.tick(d.now, mut tx)
+        if tx.len() > 0 { d.sends.push(d.now) }
+        d.event = e.poll_event()
+        if d.event.is_none() {
+            let .Some(next) = e.next_deadline(d.now) else { break }
+            d.now = next
+        }
+    }
+    d
+}
