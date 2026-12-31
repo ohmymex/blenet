@@ -2,6 +2,8 @@
 
 blenet follows `lsalzman/enet` commit `5aa1b68` (2026-12-21, version 1.3.18 plus later fixes). When upstream changes, read the C diff, find the matching Blood function below, and port the change the same way.
 
+`sh tools/interop/upstream-map-check.sh ENET_DIR` checks this file against an ENet checkout at `5aa1b68` (`tools/interop/build.sh OUT` creates one in `OUT/enet`). Every `ENET_API` function in `include/enet/enet.h` must be named in the first column of a row, here or under [Not ported](#not-ported). Every `/// Port of` comment in `src/` must have a row that names its C identifier, the Blood item below the comment and that item's file. The `interop-harness` CI job runs the check.
+
 | C function or struct | C file | Blood item | Blood file |
 |---|---|---|---|
 | `enet_protocol_command_size` | `protocol.c` | `blenet.wire.command_size` | `src/wire/constants.blood` |
@@ -109,5 +111,27 @@ blenet follows `lsalzman/enet` commit `5aa1b68` (2026-12-21, version 1.3.18 plus
 | `enet_socket_send` | `unix.c`, `win32.c` | `std.sys.Net.send_to` via `blenet.send_tx` | `src/host_loop.blood` |
 | `enet_socket_receive` | `unix.c`, `win32.c` | `std.sys.Net.recv_from` via `blenet.drain_rx` | `src/host_loop.blood` |
 | `enet_socket_wait` | `unix.c`, `win32.c` | `std.sys.Poll.wait` via `blenet.Host.service` | `src/host_loop.blood` |
+| `enet_socket_create`, `enet_socket_bind` | `unix.c`, `win32.c` | `std.sys.bind_udp` via `blenet.Host.open` | `src/host.blood` |
+| `enet_socket_set_option` (`ENET_SOCKOPT_NONBLOCK`) | `unix.c`, `win32.c` | `std.sys.Net.set_nonblocking` via `blenet.Host.open` | `src/host.blood` |
+| `enet_socket_get_address` | `unix.c`, `win32.c` | `std.sys.Net.local_port` via `blenet.Host.open`, read back with `blenet.Host.local_addr` | `src/host.blood` |
+| `enet_socket_destroy` | `unix.c`, `win32.c` | `std.sys.Net.close_quiet` via `blenet.Host.close` | `src/host.blood` |
 | `ENetHost` (protocol fields) | `include/enet/enet.h` | `blenet.Engine` | `src/engine/engine.blood` |
-| `packetLoss`, `packetLossVariance`, `packetLossEpoch` | `include/enet/enet.h` | Not ported (non-goal) | |
+
+## Not ported
+
+| C function or field | C file | Reason |
+|---|---|---|
+| `enet_initialize`, `enet_initialize_with_callbacks`, `enet_deinitialize` | `unix.c`, `win32.c`, `callbacks.c` | blenet keeps no global state and allocates through Blood, so there is nothing to set up or tear down. |
+| `enet_linked_version` | `callbacks.c` | `blenet.UPSTREAM_COMMIT` names the upstream commit; the package version is in `package.blood`. |
+| `enet_time_set` | `unix.c`, `win32.c` | The Host reads `std.sys.Clock`; tests provide a test or simulated clock layer instead of setting the time. |
+| `enet_socket_set_option` (`ENET_SOCKOPT_BROADCAST`, `ENET_SOCKOPT_RCVBUF`, `ENET_SOCKOPT_SNDBUF`) | `unix.c`, `win32.c` | `Host.open` does not set them. `std.sys.Net` in Blood 0.0.28 has no setter for buffer sizes; `set_broadcast` exists but is not called. |
+| `enet_socket_get_option` | `unix.c`, `win32.c` | The ENet host never calls it. `std.sys.Net` reports socket errors as `std.sys.IoError`. |
+| `enet_socket_listen`, `enet_socket_accept`, `enet_socket_connect`, `enet_socket_shutdown` | `unix.c`, `win32.c` | Socket helpers for applications; the ENet host never calls them on its UDP socket. |
+| `enet_socketset_select` | `unix.c`, `win32.c` | The Host waits on its one socket with `std.sys.Poll`. |
+| `enet_address_set_host_ip`, `enet_address_get_host_ip` | `unix.c`, `win32.c` | Addresses are `std.sys.SocketAddr`: `parse_ip` and `text` convert IP text. |
+| `enet_address_set_host`, `enet_address_get_host` | `unix.c`, `win32.c` | Name lookup is `std.sys.Dns.resolve`. |
+| `enet_packet_resize` | `packet.c` | Packets cross the API as bytes: `send` copies a `[u8]` and `Event.Received` carries a `Vec<u8>`. |
+| `enet_host_compress`, `enet_host_compress_with_range_coder` | `host.c`, `compress.c` | Set `Config.compressor` (`.RangeCoder` or `.Custom`) before `Host.open`; it cannot change afterwards. |
+| `enet_host_channel_limit` | `host.c` | Set `Config.channel_limit` before `Host.open`. |
+| `enet_range_coder_destroy` | `compress.c` | Blood frees a `RangeCoder` with its owner. |
+| `packetLoss`, `packetLossVariance`, `packetLossEpoch` | `include/enet/enet.h` | Upstream packet loss statistics are a v0.1 non-goal in the design. |
