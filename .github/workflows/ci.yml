@@ -128,3 +128,20 @@ jobs:
         run: sh tools/interop/matrix.sh "$RUNNER_TEMP/enet/bin" --require-blenet
       - name: Interop matrix with faults
         run: sh tools/interop/matrix.sh "$RUNNER_TEMP/enet/bin" --require-blenet --faults
+
+  bench-linux:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install Blood
+        run: sh tools/ci/install-blood.sh linux-x86_64
+      - name: Fetch dependencies
+        run: blood pkg fetch
+      - name: Run benchmarks and save baseline
+        run: blood bench bench --save "$RUNNER_TEMP/linux-x86_64"
+      - name: Upload benchmark baseline
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-linux-x86_64
+          path: ${{ runner.temp }}/linux-x86_64

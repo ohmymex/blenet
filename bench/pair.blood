@@ -1,0 +1,69 @@
+namespace bench
+
+pub struct Pair {
+    pub server: blenet.Engine
+    pub client: blenet.Engine
+    priv server_addr: std.sys.SocketAddr
+    priv client_addr: std.sys.SocketAddr
+    priv server_tx: blenet.TxQueue
+    priv client_tx: blenet.TxQueue
+    priv next_connect_id: u32 = 1
+}
+
+pub fn pair_new(server_peers: u64, client_peers: u64) -> Pair {
+    let srv_cfg = blenet.Config { peer_count: server_peers, instance_tag: 1 }
+    let cli_cfg = blenet.Config { peer_count: client_peers, instance_tag: 2 }
+    let .Ok(server) = try blenet.Engine.new(srv_cfg) else { assert false }
+    let .Ok(client) = try blenet.Engine.new(cli_cfg) else { assert false }
+    Pair {
+        server: move server,
+        client: move client,
+        server_addr: std.sys.SocketAddr.localhost(40000),
+        client_addr: std.sys.SocketAddr.localhost(40001),
+        server_tx: blenet.TxQueue.new(),
+        client_tx: blenet.TxQueue.new(),
+    }
+}
+
+/// Runs one tick and delivers all queued datagrams in both directions without draining events.
+pub fn pair_step(mut p: Pair, now: u32) -> bool {
+    p.client.tick(now, mut p.client_tx)
+    p.server.tick(now, mut p.server_tx)
+    let c_len = p.client_tx.len()
+    let s_len = p.server_tx.len()
+    if c_len == 0 && s_len == 0 { return false }
+    for i in 0u64..c_len {
+        p.server.receive(now, p.client_addr, p.client_tx.datagram(i))
+    }
+    p.client_tx.clear()
+    for i in 0u64..s_len {
+        p.client.receive(now, p.server_addr, p.server_tx.datagram(i))
+    }
+    p.server_tx.clear()
+    true
+}
+
+/// Moves all datagrams in both directions until quiet and returns the number of events drained.
+pub fn pair_pump(mut p: Pair, now: u32) -> u64 {
+    let events: u64 = 0
+    while pair_step(mut p, now) {
+        while p.server.poll_event() is .Some(_) { events += 1 }
+        while p.client.poll_event() is .Some(_) { events += 1 }
+    }
+    while p.server.poll_event() is .Some(_) { events += 1 }
+    while p.client.poll_event() is .Some(_) { events += 1 }
+    events
+}
+
+pub fn pair_connect(mut p: Pair, count: u64, now: u32) -> Vec<blenet.PeerId> {
+    let ids: Vec<blenet.PeerId> = Vec.with_capacity(count)
+    for _ in 0u64..count {
+        let cid = p.next_connect_id
+        p.next_connect_id = cid.wrapping_add(1)
+        if p.next_connect_id == 0 { p.next_connect_id = 1 }
+        let .Ok(id) = try p.client.connect(now, p.server_addr, 2, 0, cid) else { assert false }
+        ids.push(id)
+    }
+    let _ = pair_pump(mut p, now)
+    ids
+}

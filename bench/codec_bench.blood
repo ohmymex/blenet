@@ -1,5 +1,60 @@
 namespace bench
 
+/// Builds a 1392-byte datagram holding a sent-time header and 32 SEND_RELIABLE commands.
+priv fn build_datagram_32_commands() -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(1392)
+    let hdr = blenet.wire.Header {
+        peer_id: 0,
+        session: 0,
+        compressed: false,
+        sent_time: .Some(1000),
+    }
+    blenet.wire.write_header(mut out, hdr)
+    // 4-byte header + 32 * 6-byte command headers leaves 1196 bytes: 31 * 37 + 49.
+    let small: Vec<u8> = Vec.filled(37, 0x41u8)
+    let last: Vec<u8> = Vec.filled(49, 0x42u8)
+    for i in 0u16..32 {
+        let payload: [u8] = if i == 31 { last } else { small }
+        let cmd = blenet.wire.Command {
+            header: blenet.wire.CommandHeader {
+                command: blenet.wire.COMMAND_SEND_RELIABLE,
+                acknowledge: true,
+                unsequenced: false,
+                channel_id: 0,
+                reliable_sequence_number: i,
+            },
+            body: .SendReliable { payload: blenet.wire.Span { offset: 0, len: payload.len() } },
+        }
+        let .Ok(_) = try blenet.wire.write_command(mut out, cmd, payload) else { assert false }
+    }
+    out.into_vec()
+}
+
+priv fn repeating_payload_1392() -> Vec<u8> {
+    let buf: Vec<u8> = Vec.with_capacity(1392)
+    for i in 0u64..1392 {
+        buf.push(((i % 16) * 17).to_u8())
+    }
+    buf
+}
+
+pub fn bench_decode_datagram_32_commands(mut b: std.perf.Bencher) -> u64 {
+    let datagram = build_datagram_32_commands()
+    let acc: u64 = 0
+    while b.step() {
+        let .Ok(decoded) = try blenet.wire.read_header(datagram, false) else { assert false }
+        let body = datagram[decoded.body_offset..datagram.len()]
+        let cursor = blenet.wire.CommandCursor.new()
+        let count: u64 = 0
+        while cursor.next(body) is .Some(cmd) {
+            count += 1
+            acc = acc.wrapping_add(cmd.header.reliable_sequence_number.to_u64())
+        }
+        acc = acc.wrapping_add(count)
+    }
+    acc
+}
+
 /// CRC32 over 1392 bytes, the default ENet MTU (`Config.mtu`), so one call covers a full datagram.
 pub fn bench_crc32_1392(mut b: std.perf.Bencher) -> u64 {
     let datagram: Vec<u8> = Vec.with_capacity(1392)
@@ -9,6 +64,18 @@ pub fn bench_crc32_1392(mut b: std.perf.Bencher) -> u64 {
     let acc: u64 = 0
     while b.step() {
         acc = acc ^ blenet.crc32(datagram).to_u64()
+    }
+    acc
+}
+
+pub fn bench_range_coder_1392(mut b: std.perf.Bencher) -> u64 {
+    let payload = repeating_payload_1392()
+    let rc = blenet.compress.RangeCoder.new()
+    let out = std.bytes.Bytes.with_capacity(1392)
+    let acc: u64 = 0
+    while b.step() {
+        out.clear()
+        acc = acc.wrapping_add(rc.compress(payload, 1392, mut out))
     }
     acc
 }

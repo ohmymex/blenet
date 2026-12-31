@@ -1,0 +1,63 @@
+namespace bench
+
+test "bench pair delivers what it sends" {
+    let p = pair_new(1, 1)
+    let ids = pair_connect(mut p, 1, 1000)
+    assert ids.len() == 1
+    assert p.server.stats().connected_peers == 1
+    assert p.client.stats().connected_peers == 1
+
+    let payload: Vec<u8> = Vec.filled(32, 0x5Au8)
+    for _ in 0u64..100 {
+        let .Ok(_) = try p.client.send(ids[0], 0, payload, .Reliable) else { assert false }
+    }
+    let received: u64 = 0
+    while pair_step(mut p, 1000) {
+        while p.server.poll_event() is .Some(ev) {
+            if ev is .Received { bytes, .. } {
+                assert bytes.len() == 32
+                received += 1
+            }
+        }
+        while p.client.poll_event() is .Some(_) {}
+    }
+    assert received == 100
+
+    let big_payload: Vec<u8> = Vec.filled(80000, 0x3Cu8)
+    let .Ok(_) = try p.client.send(ids[0], 0, big_payload, .Reliable) else { assert false }
+    let big_received: u64 = 0
+    while pair_step(mut p, 1000) {
+        while p.server.poll_event() is .Some(ev) {
+            if ev is .Received { bytes, .. } {
+                assert bytes.len() == 80000
+                big_received += 1
+            }
+        }
+        while p.client.poll_event() is .Some(_) {}
+    }
+    assert big_received == 1
+
+    let many = pair_new(1000, 1000)
+    let many_ids = pair_connect(mut many, 1000, 1000)
+    assert many_ids.len() == 1000
+    assert many.server.stats().connected_peers == 1000
+    assert many.client.stats().connected_peers == 1000
+}
+
+test "codec benchmark inputs match MTU and compress" {
+    let datagram = build_datagram_32_commands()
+    assert datagram.len() == 1392
+    let .Ok(decoded) = try blenet.wire.read_header(datagram, false) else { assert false }
+    let body = datagram[decoded.body_offset..datagram.len()]
+    let cursor = blenet.wire.CommandCursor.new()
+    let count: u64 = 0
+    while cursor.next(body) is .Some(_) { count += 1 }
+    assert count == 32
+    assert cursor.stop_reason() == .End
+
+    let payload = repeating_payload_1392()
+    let rc = blenet.compress.RangeCoder.new()
+    let out = std.bytes.Bytes.with_capacity(1392)
+    let written = rc.compress(payload, 1392, mut out)
+    assert written > 0 && written < 1392
+}
