@@ -45,7 +45,7 @@ Recorded on 2026-12-31 with Blood `0.0.28` (`-O3`), macOS `25.6.0`, Apple M4 Pro
 
 ### Linux x86_64
 
-Pending the first `bench-linux` artifact from `main`.
+No baseline in the repository yet. Each `bench-linux` run on `main` uploads artifact `bench-linux-x86_64`, for example run `52964134955`; the next section says how it becomes the baseline.
 
 ## Regression gate and targets
 

@@ -4,14 +4,14 @@ blenet is ENet for the [Blood](https://blood-lang.org/) language: reliable, orde
 
 ## Status
 
-v0.1.0 is not tagged yet. Blood is pre-alpha and makes no compatibility promise before 1.0, so a new toolchain can force changes to blenet; the toolchain is pinned in `workspace.blood`.
+v0.1.0 is the first tagged release. Blood is pre-alpha and makes no compatibility promise before 1.0, so a new toolchain can force changes to blenet; the toolchain is pinned in `workspace.blood`.
 
 | Item | Value |
 |---|---|
 | Upstream followed | `lsalzman/enet` commit `5aa1b68` (1.3.18 plus later fixes), also exported as `blenet.UPSTREAM_COMMIT` |
 | Blood toolchain | 0.0.28 |
 | Codec modes in the interop matrix | plain, CRC32, range coder, CRC32 with range coder |
-| Package version | 0.1.0 in `package.blood`, no tag |
+| Package version | 0.1.0, tag `v0.1.0` |
 
 ### Interop with C ENet
 
@@ -19,13 +19,14 @@ v0.1.0 is not tagged yet. Blood is pre-alpha and makes no compatibility promise 
 
 | Platform | Evidence | Matrix | Faults | Commit, date |
 |---|---|---|---|---|
-| Linux x86_64 | CI `ubuntu-24.04`: `blood-linux`, `interop-harness` | 22/22 | 16/16 | `4e15835`, 2026-12-31 |
-| macOS arm64 | CI `macos-15`: `blood-macos`, `interop-harness-macos` | 22/22 | 16/16 | `4e15835`, 2026-12-31 |
-| Windows x86_64 | CI `windows-2025`: `blood-windows`, `interop-harness-windows` | 22/22 | 16/16 | `4e15835`, 2026-12-31 |
-| Linux VPS x86_64 and arm64 | `tools/platform/check.sh` report | pending | pending | pending |
-| WSL | `tools/platform/check.sh` report | pending | pending | pending |
+| Linux x86_64 | CI `ubuntu-24.04`: `blood-linux`, `interop-harness` | 22/22 | 16/16 | `a362208`, 2026-12-31 |
+| macOS arm64 | CI `macos-15`: `blood-macos`, `interop-harness-macos` | 22/22 | 16/16 | `a362208`, 2026-12-31 |
+| Windows x86_64 | CI `windows-2025`: `blood-windows`, `interop-harness-windows` | 22/22 | 16/16 | `a362208`, 2026-12-31 |
+| Linux x86_64 VPS, Kali rolling 2026.3 | `tools/platform/check.sh vps` report | 22/22 | 16/16 | `a362208`, 2027-01-01 |
+| Linux arm64 | none | not tested | not tested | none |
+| WSL | none | not tested | not tested | none |
 
-Each CI platform also runs `blood check`, `blood lint` and `blood test`; Linux adds the VM suite and a 20-second fuzz pass per target. Blood's own Windows support is experimental in 0.0.28. [docs/platforms.md](docs/platforms.md) has the manual check and the results.
+Each CI platform also runs `blood check`, `blood lint` and `blood test`; Linux adds the VM suite and a 20-second fuzz pass per target. The VPS run passed `blood check`, `blood lint`, 268 native tests and 214 VM tests. Blood's own Windows support is experimental in 0.0.28. [docs/platforms.md](docs/platforms.md) has the manual check and the results.
 
 ### Other evidence
 
@@ -47,7 +48,7 @@ Each CI platform also runs `blood check`, `blood lint` and `blood test`; Linux a
 
 ## Install
 
-`v0.1.0` does not exist yet, so the commands below fail until the tag is pushed, and the `github:` form is untested until then. After that:
+Add blenet `v0.1.0` to your package:
 
 ```sh
 blood pkg add github:ohmymex/blenet@v0.1.0 --caps Net,Clock,Random
