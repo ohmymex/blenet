@@ -1,4 +1,20 @@
-# blenet
+<p align="center">
+  <img alt="blenet: ENet for Blood, reliable UDP networking. Diagram shows a Blood Host exchanging CONNECT, VERIFY_CONNECT, SEND_RELIABLE and ACKNOWLEDGE commands over UDP with the C enet_peer from lsalzman/enet 5aa1b68." src="docs/assets/banner.png" width="100%">
+</p>
+
+<p align="center">
+  <a href="https://github.com/ohmymex/blenet/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/ohmymex/blenet/actions/workflows/ci.yml/badge.svg"></a>
+  <a href="https://github.com/ohmymex/blenet/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/ohmymex/blenet?color=b0122d&amp;label=release"></a>
+  <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-57606a"></a>
+</p>
+
+<p align="center">
+  <a href="#install">Install</a> ·
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#api">API</a> ·
+  <a href="#testing">Testing</a> ·
+  <a href="CHANGELOG.md">Changelog</a>
+</p>
 
 blenet is ENet for the [Blood](https://blood-lang.org/) language: reliable, ordered UDP networking that speaks the wire protocol of [C ENet](https://github.com/lsalzman/enet). It is written in Blood, with no C code and no `ffi` block. The port follows upstream function by function, and each ported function names its C original in a `/// Port of` comment listed in [docs/upstream-map.md](docs/upstream-map.md). A `Host` owns one UDP socket and drives a protocol engine that performs no I/O itself, so the same engine also runs in tests on a virtual clock and under the fuzzer.
 
