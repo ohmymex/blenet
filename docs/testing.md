@@ -158,9 +158,9 @@ Save the failing bytes or fields in a regression test before changing the genera
 sh tools/ci/fetch-check.sh "file://$PWD" --rev "$(git rev-parse HEAD)"
 ```
 
-The script writes a consumer package to a temporary directory and runs `blood pkg lock` and `blood check` there. The consumer depends on `Dep { name: "blenet", source: .Git { url: URL, rev: SHA }, caps: [.Net, .Clock, .Random] }`, reads `blenet.UPSTREAM_COMMIT`, and has a function that calls `Host.open` and `service`. Nothing runs that function, but `blood check` type-checks it, which shows that the fetched Host API resolves and that the consumer's caps cover `std.sys.Poll`. Use `--tag TAG` instead of `--rev SHA` for a release tag. Run it after changing `workspace.blood` or `package.blood`: a consumer reads the root `package.blood` as the library, and only a fetch from outside the workspace shows that it still loads. On 2026-12-31 it passed against a `file://` URL at commit `5cd7694`, the first workspace commit, and again at `b37303e` with the Host function.
+The script writes a consumer package to a temporary directory and runs `blood pkg lock` and `blood check` there. The consumer depends on `Dep { name: "blenet", source: .Git { url: URL, rev: SHA }, caps: [.Net, .Clock, .Random] }`, reads `blenet.UPSTREAM_COMMIT`, and has a function that calls `Host.open` and `service`. Nothing runs that function, but `blood check` type-checks it, which shows that the fetched Host API resolves and that the consumer's caps cover `std.sys.Poll`. Use `--tag TAG` instead of `--rev SHA` for a release tag. Run it after changing `workspace.blood` or `package.blood`: a consumer reads the root `package.blood` as the library, and only a fetch from outside the workspace shows that it still loads. On 2026-12-31 it passed against a `file://` URL at commit `f70f75c`, the first workspace commit, and again at `ae355c3` with the Host function.
 
-On 2026-12-31, `sh tools/ci/fetch-check.sh https://github.com/ohmymex/blenet --rev b798531557625604535699fcdcf055637be79fac` passed on macOS arm64 with Blood 0.0.28 (the repository was private, so `gh auth setup-git` supplied the credentials): the consumer locked one dependency and `blood check` passed.
+On 2026-12-31, `sh tools/ci/fetch-check.sh https://github.com/ohmymex/blenet --rev 02ddc9582f68ddae04653ff25c20abe7f16bcac0` passed on macOS arm64 with Blood 0.0.28 (the repository was private, so `gh auth setup-git` supplied the credentials): the consumer locked one dependency and `blood check` passed.
 
 `blood pkg add` needs the caps on the command line. Without `--caps`, it stops with "authority approval required" and prints the flag to add. On 2026-12-31, run from a consumer package with `BLENET` set to a blenet checkout, this dry run printed the `Dep` entry above with `caps: [.Clock, .Net, .Random]`:
 
@@ -168,7 +168,7 @@ On 2026-12-31, `sh tools/ci/fetch-check.sh https://github.com/ohmymex/blenet --r
 blood pkg add "file://$BLENET" --name blenet --rev "$(git -C "$BLENET" rev-parse HEAD)" --caps Net,Clock,Random --dry-run
 ```
 
-`--name blenet` is needed when the checkout directory has another name, and `--rev` needs the full 40-character SHA. The `github:ohmymex/blenet@v0.1.0` form in the README is untested until the tag exists.
+`--name blenet` is needed when the checkout directory has another name, and `--rev` needs the full 40-character SHA. On 2027-01-01, after the `v0.1.0` tag was pushed, `blood pkg add github:ohmymex/blenet@v0.1.0 --caps Net,Clock,Random --dry-run` resolved `blenet 0.1.0` at `0ba8872`, and `sh tools/ci/fetch-check.sh https://github.com/ohmymex/blenet --tag v0.1.0` passed, both on macOS arm64 while the repository was private.
 
 ## Interop matrix
 

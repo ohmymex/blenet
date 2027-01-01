@@ -31,7 +31,7 @@ blood bench bench --compare bench/baselines/macos-arm64
 
 ### macOS arm64 (`bench/baselines/macos-arm64`)
 
-Recorded on 2026-12-31 with Blood `0.0.28` (`-O3`), macOS `25.6.0`, Apple M4 Pro, on top of commit `0d7c6d9`.
+Recorded on 2026-12-31 with Blood `0.0.28` (`-O3`), macOS `25.6.0`, Apple M4 Pro, on top of commit `26080a4`.
 
 | Benchmark | Median ns/iter | p95 ns/iter | Peak RSS | Instr/iter | Cycles/iter | Allocs/iter | Heap bytes/iter |
 |---|---:|---:|---:|---:|---:|---:|---:|
