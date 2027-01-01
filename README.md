@@ -19,10 +19,10 @@ v0.1.0 is the first tagged release. Blood is pre-alpha and makes no compatibilit
 
 | Platform | Evidence | Matrix | Faults | Commit, date |
 |---|---|---|---|---|
-| Linux x86_64 | CI `ubuntu-24.04`: `blood-linux`, `interop-harness` | 22/22 | 16/16 | `a362208`, 2026-12-31 |
-| macOS arm64 | CI `macos-15`: `blood-macos`, `interop-harness-macos` | 22/22 | 16/16 | `a362208`, 2026-12-31 |
-| Windows x86_64 | CI `windows-2025`: `blood-windows`, `interop-harness-windows` | 22/22 | 16/16 | `a362208`, 2026-12-31 |
-| Linux x86_64 VPS, Kali rolling 2026.3 | `tools/platform/check.sh vps` report | 22/22 | 16/16 | `a362208`, 2027-01-01 |
+| Linux x86_64 | CI `ubuntu-24.04`: `blood-linux`, `interop-harness` | 22/22 | 16/16 | `a968984`, 2027-01-01 |
+| macOS arm64 | CI `macos-15`: `blood-macos`, `interop-harness-macos` | 22/22 | 16/16 | `a968984`, 2027-01-01 |
+| Windows x86_64 | CI `windows-2025`: `blood-windows`, `interop-harness-windows` | 22/22 | 16/16 | `a968984`, 2027-01-01 |
+| Linux x86_64 VPS, Kali rolling 2026.3 | `tools/platform/check.sh vps` report | 22/22 | 16/16 | `7caaaf2`, 2027-01-01 |
 | Linux arm64 | none | not tested | not tested | none |
 | WSL | none | not tested | not tested | none |
 
