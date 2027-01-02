@@ -1,0 +1,50 @@
+namespace blenet
+
+// C ENet 5aa1b68 guards only 2 bytes before it decompresses, so a compressed
+// datagram shorter than its header reads past the buffer there. In Blood that
+// read would trap and end the process. `handle_incoming_buf` reads the header
+// first and drops the datagram when that fails, and these tests pin it.
+priv fn receive_short_datagrams(mut e: Engine, from: std.sys.SocketAddr) {
+    let heads: Vec<u16> = [0x0000u16, 0x0FFFu16, 0x4FFFu16, 0x8FFFu16, 0xCFFFu16, 0xFFFFu16, 0x4000u16, 0xC000u16,
+        0x7FFFu16, 0xBFFFu16, 0x3FFFu16, 0xF000u16, 0x4001u16, 0xC001u16, 0x8000u16, 0x0001u16]
+    for b0 in 0u64..256 {
+        e.receive(1000, from, [b0.to_u8()])
+        for b1 in 0u64..256 {
+            e.receive(1000, from, [b0.to_u8(), b1.to_u8()])
+        }
+    }
+    for h in heads {
+        for len in 3u64..12 {
+            for fill in [0x00u8, 0xFFu8, 0x55u8] {
+                let d: Vec<u8> = Vec.filled(len, fill)
+                d[0] = (h >> 8).to_u8()
+                d[1] = (h & 0xFF).to_u8()
+                e.receive(1000, from, d)
+            }
+        }
+    }
+    while e.poll_event() is .Some(_) {}
+}
+
+priv fn short_datagram_config(mode: u64) -> Config {
+    Config {
+        peer_count: 2,
+        checksum: if mode % 2 == 1 { .Crc32 } else { .Off },
+        compressor: if mode >= 2 { .RangeCoder } else { .Off },
+    }
+}
+
+test "short datagrams from an unknown address never trap" {
+    for mode in 0u64..4 {
+        let e = Engine.new(short_datagram_config(mode))?
+        receive_short_datagrams(mut e, fixture_addr(41000))
+    }
+}
+
+test "short datagrams from a connected peer never trap" {
+    for mode in 0u64..4 {
+        let e = Engine.new(short_datagram_config(mode))?
+        let _ = fixture_connect(mut e, 0, fixture_addr(9000), 1, 0)
+        receive_short_datagrams(mut e, fixture_addr(9000))
+    }
+}
