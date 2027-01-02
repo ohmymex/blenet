@@ -86,7 +86,7 @@ blenet follows `lsalzman/enet` commit `5aa1b68` (2026-12-21, version 1.3.18 plus
 | `enet_protocol_send_acknowledgements` | `protocol.c` | `blenet.send_acknowledgements` | `src/engine/tick.blood` |
 | `enet_protocol_check_timeouts` | `protocol.c` | `blenet.check_timeouts` | `src/engine/tick.blood` |
 | `enet_protocol_check_outgoing_commands` | `protocol.c` | `blenet.check_outgoing_commands` | `src/engine/tick.blood` |
-| `enet_protocol_send_outgoing_commands` | `protocol.c` | `blenet.send_outgoing_commands` | `src/engine/tick.blood` |
+| `enet_protocol_send_outgoing_commands` | `protocol.c` | `blenet.send_outgoing_commands`. With a checksum enabled and a negotiated peer MTU above 4092, `batch_limit` caps the batch at 4092 bytes before the checksum to fit the [4096-byte receive buffer](../src/engine/batch_limit_tests.blood). C ENet `5aa1b68` packs up to the peer MTU, then adds four checksum bytes (`protocol.c:1488-1490,1715`). | `src/engine/tick.blood` |
 | `enet_host_flush` | `protocol.c` | `blenet.Engine.flush` | `src/engine/tick.blood` |
 | `enet_peer_has_outgoing_commands` | `peer.c` | `blenet.peer_has_outgoing_commands` | `src/engine/disconnect.blood` |
 | `enet_peer_disconnect` | `peer.c` | `blenet.peer_disconnect` | `src/engine/disconnect.blood` |
