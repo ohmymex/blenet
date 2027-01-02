@@ -15,6 +15,19 @@ test "options follow enet_peer" {
     assert (try parse_options(["client", "127.0.0.1", "70000"])).is_err()
 }
 
+test "both peers accept ENet MTUs and only the client can fill a batch" {
+    let server = parse_options(["server", "17300", "--mtu", "576", "--crc"])?
+    assert config_for(server).mtu == 576 && server.crc
+    let client = parse_options(["client", "localhost", "17300", "--fill-mtu", "--mtu", "4096"])?
+    assert config_for(client).mtu == 4096 && client.fill_mtu
+    assert config_for(parse_options(["server", "17300"])?).mtu == 1392
+    assert (try parse_options(["server", "17300", "--fill-mtu"])).is_err()
+    assert (try parse_options(["server", "17300", "--mtu"])).is_err()
+    for value in ["575", "4097", "-1", "4092x", "4294967296"] {
+        assert (try parse_options(["client", "localhost", "17300", "--mtu", value.clone()])).is_err()
+    }
+}
+
 test "burst messages match the C harness" {
     let m = burst_message(9)
     assert m.len() == 3000 && m[0] == 0 && m[3] == 9 && m[4] == 51

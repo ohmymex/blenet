@@ -12,6 +12,8 @@ pub struct Options {
     pub port: u16
     pub crc: bool
     pub rc: bool
+    pub mtu: u32
+    pub fill_mtu: bool
     pub burst: u32
     pub wait_ms: Option<u32>
     pub disconnect: DisconnectMode
@@ -58,6 +60,8 @@ pub fn parse_options(args: Vec<str>) -> Options fails { std.Malformed } {
 
     let crc = false
     let rc = false
+    let mtu = 1392u32
+    let fill_mtu = false
     let burst: u32 = 0
     let wait_ms: Option<u32> = .None
     let disconnect: DisconnectMode = .Graceful
@@ -69,6 +73,15 @@ pub fn parse_options(args: Vec<str>) -> Options fails { std.Malformed } {
             idx += 1
         } else if arg == "--rc" {
             rc = true
+            idx += 1
+        } else if arg == "--mtu" && idx + 1 < args.len() {
+            mtu = parse_u32_str(args[idx + 1])?
+            if mtu < blenet.wire.MINIMUM_MTU || mtu > blenet.wire.MAXIMUM_MTU {
+                fail std.Malformed { at: idx + 1 }
+            }
+            idx += 2
+        } else if arg == "--fill-mtu" && role == .Client {
+            fill_mtu = true
             idx += 1
         } else if role != .Client || idx + 1 >= args.len() {
             fail std.Malformed { at: idx }
@@ -95,7 +108,7 @@ pub fn parse_options(args: Vec<str>) -> Options fails { std.Malformed } {
         }
     }
 
-    Options { role, host, port, crc, rc, burst, wait_ms, disconnect }
+    Options { role, host, port, crc, rc, mtu, fill_mtu, burst, wait_ms, disconnect }
 }
 
 pub fn config_for(o: Options) -> blenet.Config {
@@ -105,6 +118,7 @@ pub fn config_for(o: Options) -> blenet.Config {
     blenet.Config {
         peer_count,
         channel_limit: 2,
+        mtu: o.mtu,
         checksum,
         compressor,
     }

@@ -45,15 +45,24 @@ priv fn remove_sent_unreliable_commands(mut e: Engine, slot: u64) {
     }
 }
 
+// ENet adds the checksum after packing. Leave room for it in the receiver's
+// buffer without changing the negotiated MTU or the fragment size.
+priv fn batch_limit(e: Engine, slot: u64) -> u64 {
+    let mtu = e.peers[slot].mtu.to_u64()
+    if e.config.checksum is .Off { return mtu }
+    std.num.min(mtu, blenet.wire.MAXIMUM_MTU.to_u64() - 4)
+}
+
 /// Port of enet_protocol_send_acknowledgements (protocol.c).
 @overflow(wrap)
 priv fn send_acknowledgements(mut e: Engine, slot: u64) {
     let size = blenet.wire.command_size(blenet.wire.COMMAND_ACKNOWLEDGE)
     let used: u64 = 0
     let count = e.peers[slot].acknowledgements.len()
+    let limit = batch_limit(e, slot)
     while used < count {
         if e.command_count >= blenet.wire.MAXIMUM_PACKET_COMMANDS.to_u64() ||
-           e.buffer_count >= BUFFER_MAXIMUM || e.peers[slot].mtu.to_u64() - e.packet_size < size {
+           e.buffer_count >= BUFFER_MAXIMUM || limit - e.packet_size < size {
             e.peers[slot].continue_sending = true
             break
         }
@@ -189,6 +198,7 @@ priv fn check_outgoing_commands(mut e: Engine, slot: u64) -> bool {
     let window_wrap = false
     let can_ping = true
     let mtu = e.peers[slot].mtu
+    let batch_max = batch_limit(e, slot)
     while ordinary != NIL || reliable != NIL {
         let use_reliable = reliable != NIL && (ordinary == NIL ||
             time_less(e.outgoing[reliable.to_u64()].queue_time, e.outgoing[ordinary.to_u64()].queue_time))
@@ -228,7 +238,7 @@ priv fn check_outgoing_commands(mut e: Engine, slot: u64) -> bool {
         }
 
         let size = blenet.wire.command_size(header.command)
-        let space = mtu.to_u64() - e.packet_size
+        let space = batch_max - e.packet_size
         if e.command_count >= blenet.wire.MAXIMUM_PACKET_COMMANDS.to_u64() ||
            e.buffer_count + 1 >= BUFFER_MAXIMUM || space < size ||
            (packet != NIL && space.to_u16() < (size + length.to_u64()).to_u16()) {
@@ -381,7 +391,7 @@ priv fn send_outgoing_commands(mut e: Engine, mut tx: TxQueue, immediate: bool, 
             if (empty || check_outgoing_commands(mut e, slot)) &&
                list_is_empty(e.peers[slot].sent_reliable_commands) &&
                time_difference(e.service_time, e.peers[slot].last_receive_time) >= e.peers[slot].ping_interval &&
-               e.peers[slot].mtu.to_u64() - e.packet_size >= blenet.wire.command_size(blenet.wire.COMMAND_PING) {
+               batch_limit(e, slot) - e.packet_size >= blenet.wire.command_size(blenet.wire.COMMAND_PING) {
                 peer_ping(mut e, slot)
                 let _ = check_outgoing_commands(mut e, slot)
             }

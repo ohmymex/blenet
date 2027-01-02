@@ -35,6 +35,30 @@ and `now` in plain mode for each pair that includes the C peer. The smoke
 script runs just the C pair in plain and combined modes on ports
 `PLAIN_PORT` (17191) and `CRC_RC_PORT` (17192).
 
+Five more rows run with CRC32 and no relay. Filter them with `--only crc-mtu`.
+The matrix checks the negotiated MTU. In the full batch rows the client
+measures the UDP payload bytes sent by one flush of two reliable messages
+on channel 0.
+
+| MTU | Client to server | Messages | Expected result |
+|---|---|---|---|
+| 4096 | C to blenet | Standard exchange | All four echoes arrive |
+| 4092 | Both directions | Full batch | One 4096-byte datagram |
+| 4096 | blenet to C | Full batch | Two datagrams, 4108 bytes total |
+| 4096 | C to blenet | Full batch | `XFAIL` for one 4100-byte datagram |
+
+C ENet at `5aa1b68` appends the checksum after packing up to the MTU.
+Above MTU 4092 this send bug can produce a datagram larger than ENet's
+4096-byte receive buffer. The C echo server in this harness works around
+the bug by flushing each reply separately when a checksum is enabled and
+the negotiated MTU exceeds 4092. Otherwise it can combine blenet's two
+sends into one oversized reply. An unmodified C peer can still send it.
+
+The C client uses upstream packing. The last row reports `XFAIL` only
+when the client sends one 4100-byte datagram, both reliable messages
+are lost, the other channel's echoes arrive and the peers disconnect.
+Any other outcome fails that row.
+
 With `--faults`, the relay drops 5% of incoming datagrams and duplicates 5%
 of the survivors. Each copy waits 5 to 25 ms. The client must receive the
 two reliable echoes and all 200 burst messages exactly once, in order per
@@ -55,8 +79,8 @@ MATRIX_PORT=18000 MATRIX_SEED=7 sh tools/interop/matrix.sh "$OUT/bin" \
 ## Reference peer
 
 ```text
-enet_peer server PORT [--crc] [--rc]
-enet_peer client HOST PORT [--crc] [--rc] [--burst N] [--wait-ms N] [--disconnect graceful|later|now]
+enet_peer server PORT [--crc] [--rc] [--mtu N]
+enet_peer client HOST PORT [--crc] [--rc] [--mtu N] [--fill-mtu] [--burst N] [--wait-ms N] [--disconnect graceful|later|now]
 ```
 
 Use the same options on both peers for CRC32 (`--crc`) and the range coder
@@ -64,6 +88,13 @@ Use the same options on both peers for CRC32 (`--crc`) and the range coder
 the reliable and unsequenced flags. The client sends `hello, blenet` and a
 5000-byte fragmented packet reliably on channel 0, then `unreliable` and
 `unsequenced` on channel 1.
+
+Both peers accept `--mtu N` (576-4096, default 1392). The smaller offer wins.
+On the client, `--fill-mtu` flushes the handshake ACK first, then sends
+20 bytes and MTU minus 36 bytes. The four-byte header and two six-byte
+command headers fill the remaining 16 bytes before the checksum.
+The client prints the number of datagrams and their total size before
+sending the channel 1 messages.
 
 `--burst N` adds N reliable messages. Message `i` starts at zero, uses
 channel `i % 2` and contains a big-endian 32-bit index followed by byte

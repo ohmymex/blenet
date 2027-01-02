@@ -111,15 +111,32 @@ priv fn exchange(
 ) -> bool
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio }
 {
-    let small = std.bytes.of_str("hello, blenet")
-    let big = big_payload()
-    let unrel = std.bytes.of_str("unreliable")
-    let unseq = std.bytes.of_str("unsequenced")
-    let send_ok = (try host.send(peer, 0, small, .Reliable)).is_ok()
-        && (try host.send(peer, 0, big, .Reliable)).is_ok()
-        && (try host.send(peer, 1, unrel, .Unreliable { unreliable_fragments: false })).is_ok()
-        && (try host.send(peer, 1, unseq, .Unsequenced { unreliable_fragments: false })).is_ok()
-    if !send_ok {
+    let .Ok(info) = try host.peer_info(peer) else {
+        write_err("client: cannot read the negotiated MTU")
+        return false
+    }
+    write_line("mtu=${info.mtu}")
+    if o.fill_mtu {
+        echoes.small = std.bytes.of_str("hello, blenet (mtu)!")
+        // Allow four bytes for the header and six per reliable command.
+        echoes.big.truncate(info.mtu.to_u64() - 16 - echoes.small.len())
+        // Keep the handshake ACK out of the two-command batch.
+        host.flush()
+    }
+    let before = host.stats()
+    if (try host.send(peer, 0, echoes.small, .Reliable)).is_err() ||
+       (try host.send(peer, 0, echoes.big, .Reliable)).is_err() {
+        write_err("client: reliable send failed")
+        return false
+    }
+    if o.fill_mtu {
+        host.flush()
+        let after = host.stats()
+        let count = after.sent_datagrams - before.sent_datagrams
+        write_line("batch datagrams=$count bytes=${after.sent_bytes - before.sent_bytes}")
+    }
+    if (try host.send(peer, 1, echoes.unrel, .Unreliable { unreliable_fragments: false })).is_err() ||
+       (try host.send(peer, 1, echoes.unseq, .Unsequenced { unreliable_fragments: false })).is_err() {
         write_err("client: send failed")
         return false
     }
@@ -264,8 +281,8 @@ pub fn main() -> u8 {
         let args = std.os.args()
         let opts_opt: Option<Options> = try parse_options(args)
         let .Some(opts) = opts_opt else {
-            write_err("usage: blenet_peer server PORT [--crc] [--rc]")
-            write_err("       blenet_peer client HOST PORT [--crc] [--rc] [--burst N] [--wait-ms N] [--disconnect graceful|later|now]")
+            write_err("usage: blenet_peer server PORT [--crc] [--rc] [--mtu N]")
+            write_err("       blenet_peer client HOST PORT [--crc] [--rc] [--mtu N] [--fill-mtu] [--burst N] [--wait-ms N] [--disconnect graceful|later|now]")
             return 2u8
         }
         if opts.role == .Server {
