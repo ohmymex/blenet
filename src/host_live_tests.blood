@@ -32,8 +32,9 @@ priv fn exchange_loopback(mut server: Host, mut client: Host, target: std.sys.So
     let got_big = false
     while !got_big && live_now_ns() < deadline {
         let _ = client.service(5)?
-        if server.service(5)? is .Some(.Received { channel, bytes, .. }) {
+        if server.service(5)? is .Some(.Received { channel, bytes, delivery, .. }) {
             assert channel == 0
+            assert delivery == .Reliable
             assert bytes == big
             got_big = true
         }
@@ -100,6 +101,26 @@ test "dual-stack IPv6 server accepts an IPv4 client when V6ONLY is off" {
         let target = std.sys.SocketAddr.localhost(server.local_addr().port())
         let remote = exchange_loopback(mut server, mut client, target)?
         assert remote.is_v6()
+    }
+}
+
+@tag("live", "native")
+test "IPv6-only server refuses an IPv4 client when V6ONLY is on" {
+    provide { std.sys.Host, V6Policy(true) } {
+        let server = Host.open(std.sys.SocketAddr.unspecified_v6(0), Config { peer_count: 4 })?
+        defer { let _ = try server.close() }
+        let client = Host.open(std.sys.SocketAddr.localhost(0), Config { peer_count: 1 })?
+        defer { let _ = try client.close() }
+
+        let target = std.sys.SocketAddr.localhost(server.local_addr().port())
+        let _peer = client.connect(target, 2, 0)?
+        let deadline = live_now_ns() + 500_000_000u64
+        while live_now_ns() < deadline {
+            assert !(client.service(5)? is .Some(.Connected { .. }))
+            assert !(server.service(5)? is .Some(.Connected { .. }))
+        }
+        assert client.stats().sent_datagrams >= 1
+        assert server.stats().received_datagrams == 0
     }
 }
 

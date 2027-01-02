@@ -42,7 +42,7 @@ v0.1.0 is the first tagged release. Blood is pre-alpha and makes no compatibilit
 | Linux arm64 | none | not tested | not tested | none |
 | WSL | none | not tested | not tested | none |
 
-Each CI platform also runs `blood check`, `blood lint` and `blood test`; Linux adds the VM suite and a 20-second fuzz pass per target. The VPS run passed `blood check`, `blood lint`, 268 native tests and 214 VM tests. Blood's own Windows support is experimental in 0.0.28. [docs/platforms.md](docs/platforms.md) has the manual check and the results.
+Each CI platform also runs `blood check`, `blood lint` and `blood test`; Linux adds the VM suite and a 20-second fuzz pass per target. The VPS run passed `blood check`, `blood lint`, 268 native tests and 214 VM tests. Blood's own Windows support is experimental in 0.0.30. [docs/platforms.md](docs/platforms.md) has the manual check and the results.
 
 ### Other evidence
 
@@ -55,7 +55,7 @@ Each CI platform also runs `blood check`, `blood lint` and `blood test`; Linux a
 ### Not tested or not ported
 
 - IPv6. [src/host_live_tests.blood](src/host_live_tests.blood) tests IPv6 loopback (`::1` to `::1`) and a dual-stack `[::]` server with `set_v6_only(false)` accepting an IPv4 client (handshake, 5000-byte reliable exchange, disconnect). OS default `V6ONLY` behavior is not tested (wrap `std.sys.Net.bind` to call `set_v6_only` when you need a fixed policy). The C interop matrix remains IPv4 only.
-- Link-local IPv6 `scope_id`. Peer matching compares IP and port without `scope_id`, and duplicate-peer checks compare IP only, so the same link-local address on two interfaces is treated as one peer. Observed in engine simulation; not tested on two physical interfaces.
+- Link-local IPv6 `scope_id`. Datagrams for a connected peer are matched by peer ID, session, IP and port without `scope_id`, and the stored remote `scope_id` follows the latest datagram (`src/engine/receive.blood`). The duplicate-peer limit counts IP only, and a `CONNECT` with a different `connect_id` still gets its own slot (`src/engine/connect.blood`). Observed in engine simulation; not tested on two physical interfaces.
 - Big-endian machines: no test has run on one.
 - C ENet versions other than `5aa1b68` as the remote peer.
 - Socket buffer sizes. `enet_host_create` sets `SO_RCVBUF` and `SO_SNDBUF` to 256 KiB; `Host.open` leaves the system defaults because `std.sys.Net` in Blood 0.0.30 has no setter for them.
@@ -293,7 +293,7 @@ Everything below is in the `blenet` namespace. In the tables, `needs` lists serv
 
 A packet larger than one fragment is sent as reliable fragments unless `unreliable_fragments` is `true`, which matches `ENET_PACKET_FLAG_UNRELIABLE_FRAGMENT`.
 
-`.Reliable` is always ordered per channel. ENet 1.3.x has no unordered reliable delivery; in `5aa1b68`, combining `ENET_PACKET_FLAG_RELIABLE | ENET_PACKET_FLAG_UNSEQUENCED` (as suggested in upstream issue #255) is still sent as ordered `SEND_RELIABLE` (`peer.c:202-208`).
+`.Reliable` is always ordered per channel. ENet 1.3.x has no unordered reliable delivery; in `5aa1b68`, combining `ENET_PACKET_FLAG_RELIABLE | ENET_PACKET_FLAG_UNSEQUENCED` (as suggested in upstream issue #255) is still sent as ordered `SEND_RELIABLE` if it fits in one fragment, or ordered `SEND_FRAGMENT` otherwise (`peer.c:124-151,202-211`).
 
 ### Config
 
