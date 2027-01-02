@@ -16,7 +16,7 @@ The Linux CI job runs these four commands and the [20-second fuzz pass](#fuzzing
 | Tag | Selects | Runner |
 |---|---|---|
 | `fs` | Tests that read fixtures, including the 21 recorded C sessions | native |
-| `native` | The 300-trial range coder property, which exceeds the VM byte cap | native |
+| `native` | The 300-trial range coder property and the 2000-input bitwise CRC reference test, which exceed the VM byte or step cap | native |
 | `sim` | `Host` tests on `std.sim` SimNet | native |
 | `live` | `Host` tests on real UDP sockets | native |
 
@@ -34,7 +34,7 @@ blood test src/engine
 blood test --engine vm --skip-tag fs src/engine
 ```
 
-The last two commands split the full package by runner. Tests tagged `fs` read fixtures, including the 21 recorded C sessions. The `native` tag selects the 300-trial range coder property (which exceeds the VM byte cap) and Host tests that require host effects (`sim` and `live`).
+The last two commands split the full package by runner. Tests tagged `fs` read fixtures, including the 21 recorded C sessions. The `native` tag selects the 300-trial range coder property (which exceeds the VM byte cap), the 2000-input bitwise CRC reference test (which exceeds the VM step cap) and Host tests that require host effects (`sim` and `live`).
 
 ## Host
 
@@ -80,11 +80,11 @@ On 2026-12-31 the engine target passed 20000 cases on macOS arm64 with Blood 0.0
 
 ```sh
 blood test --engine vm src/wire/header_tests.blood src/wire/command_tests.blood
-blood test --engine vm src/crc32_tests.blood -k 'blenet.crc32'
+blood test --engine vm --skip-tag fs,native src/crc32_tests.blood
 blood test --engine native src/wire/vectors_tests.blood src/crc32_tests.blood
 ```
 
-The `blenet.crc32` filter selects the two pure CRC tests. The native tests read [ENet captures](../testdata/enet-1.3.18/README.md) from upstream commit `5aa1b68`. For checksum verification, CONNECT uses a zero seed. Subsequent packets use the four connectID bytes captured in CONNECT.
+`--skip-tag fs,native` skips the fixture test and the 2000-input bitwise reference test (which hits the VM step budget), leaving the two small CRC tests. The native tests read [ENet captures](../testdata/enet-1.3.18/README.md) from upstream commit `5aa1b68`. For checksum verification, CONNECT uses a zero seed. Subsequent packets use the four connectID bytes captured in CONNECT.
 
 ## Range coder
 
@@ -121,7 +121,7 @@ The wire generator favors inputs up to 64 bytes so that short headers and trunca
 |---|---|---:|
 | Header and cursor | Read with and without a checksum. Scan the raw bytes too, even when the header is short. Each command consumes at least four bytes and payload spans stay in bounds. | 100000 |
 | Command round trip | Draw one of 12 variants, encode it and compare the decoded fields, payload span and payload bytes. VERIFY_CONNECT omits the data field. | 100000 |
-| CRC32 | Compare both one-shot and split updates with `std.hash.crc32`. | 100000 |
+| CRC32 | Compare both one-shot and split updates with a private bitwise IEEE reference (the 2026-12-31 run compared against `std.hash.crc32`, before `blenet.crc32` delegated to it). | 100000 |
 | Range decoder | Stay within the output limit. On success, report the number of bytes written. On failure, roll back the output. | 100000 |
 
 The wire targets ran together in 2 min 47 s. The range decoder ran separately in 23 min 44 s. Both runs used Blood 0.0.28 on macOS arm64.
@@ -180,7 +180,7 @@ sh tools/interop/matrix.sh "$OUT/bin" --require-blenet
 sh tools/interop/matrix.sh "$OUT/bin" --require-blenet --faults
 ```
 
-`build.sh` checks out C ENet `5aa1b68` in `$OUT/enet` and builds the reference peer `enet_peer` and the fault relay. The matrix runs every client and server pairing of `enet_peer` and `blenet_peer` in the plain, crc, rc and crc-rc modes, plus `later` and `now` disconnect rows in plain mode for each pairing with the C peer: 22 rows. `--faults` sends the same pairings through the relay with 5% drops, 5% duplicates and 5 to 25 ms of delay: 16 rows. [tools/interop/README.md](../tools/interop/README.md) describes what each row checks. The `interop-harness`, `interop-harness-macos` and `interop-harness-windows` CI jobs run these commands; [platforms.md](platforms.md) records the results.
+`build.sh` checks out C ENet `5aa1b68` in `$OUT/enet` and builds the reference peer `enet_peer` and the fault relay. The matrix runs every client and server pairing of `enet_peer` and `blenet_peer` in the plain, crc, rc and crc-rc modes, `later` and `now` disconnect rows in plain mode for each pairing with the C peer, and five CRC MTU rows at 4092 and 4096 (`crc-mtu4096` from `enet_peer` to `blenet`, plus `crc-mtu4092-full` and `crc-mtu4096-full` in both directions): 27 rows, including 1 expected failure (`XFAIL`) where `enet_peer` sends a 4100-byte datagram into a 4096-byte buffer in `crc-mtu4096-full`. `--faults` sends the same plain, crc, rc and crc-rc pairings through the relay with 5% drops, 5% duplicates and 5 to 25 ms of delay: 16 rows. [tools/interop/README.md](../tools/interop/README.md) describes what each row checks. The `interop-harness`, `interop-harness-macos` and `interop-harness-windows` CI jobs run these commands; [platforms.md](platforms.md) records the results.
 
 ## Documentation checks
 
