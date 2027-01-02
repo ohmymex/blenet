@@ -145,6 +145,25 @@ test "repeated fragments are ignored" {
     assert received_bytes(mut e) == [[1, 2, 3, 4]]
 }
 
+// Reassembly counts distinct fragment numbers, not covered bytes, as 5aa1b68
+// does (lsalzman/enet PR #288 is unmerged), so a sender can complete a packet
+// it never filled. The buffer starts zeroed: the gap must come out as zeros,
+// never as bytes from an earlier packet. Buffer pooling has to keep this.
+test "a fragment set with gaps delivers zeros in the gaps" {
+    let e = Engine.new(Config { peer_count: 1 })?
+    let _ = fixture_connect(mut e, 0, fixture_addr(9000), 1, 0)
+    let earlier: Vec<u8> = Vec.filled(1000, 0xEEu8)
+    deliver_fragment(mut e, frag(1, 2, 0, 1000, 0, 500), earlier[0..500])
+    deliver_fragment(mut e, frag(1, 2, 1, 1000, 500, 500), earlier[500..1000])
+    assert received_bytes(mut e) == [earlier]
+    deliver_fragment(mut e, frag(3, 2, 0, 1000, 0, 1), [0xAA])
+    deliver_fragment(mut e, frag(3, 2, 1, 1000, 999, 1), [0xBB])
+    let expected: Vec<u8> = Vec.filled(1000, 0u8)
+    expected[0] = 0xAA
+    expected[999] = 0xBB
+    assert received_bytes(mut e) == [expected]
+}
+
 test "fragment start outside the window is acked but ignored" {
     let e = Engine.new(Config { peer_count: 1 })?
     let _ = fixture_connect(mut e, 0, fixture_addr(9000), 1, 0)
