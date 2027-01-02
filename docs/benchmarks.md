@@ -11,7 +11,8 @@ The `bench` workspace member measures the `blenet` engine and codec APIs directl
 | `bench.bench_reliable_80000` | Send one reliable 80000-byte fragmented message over a connected pair and pump delivery, ACKs and events. |
 | `bench.bench_unreliable_1000_peers` | Send one unreliable 16-byte message per peer across 1000 connected peers (one client engine to one server engine) and pump delivery and events. |
 | `bench.bench_decode_datagram_32_commands` | Decode a 1392-byte datagram with a sent-time header and 32 `SEND_RELIABLE` commands built once outside the loop. |
-| `bench.bench_crc32_1392` | Run `blenet.crc32` over a 1392-byte datagram. |
+| `bench.bench_crc32_1392` | Run `blenet.crc32` over a constant 1392-byte datagram. |
+| `bench.bench_crc32_1392_varied` | Run `blenet.crc32` over a 1392-byte datagram, mutating one byte per step so the call cannot be hoisted out of the loop. |
 | `bench.bench_range_coder_1392` | Run `RangeCoder.compress` over 1392 repeating bytes (compresses to 49 bytes) reusing the coder and output buffer. |
 
 `bench/pair_tests.blood` verifies that `pair_connect` and `pair_step` deliver all 100 reliable messages, the 80000-byte fragmented message, and 1000 concurrent peers, that the 32-command datagram is 1392 bytes and decodes into 32 commands with `stop_reason() == .End`, and that the range-coder input compresses below 1392 bytes.
@@ -31,21 +32,22 @@ blood bench bench --compare bench/baselines/macos-arm64
 
 ### macOS arm64 (`bench/baselines/macos-arm64`)
 
-Recorded on 2026-12-31 with Blood `0.0.28` (`-O3`), macOS `25.6.0`, Apple M4 Pro, on top of commit `26080a4`.
+Recorded on 2027-01-02 with Blood `0.0.30` (`-O3`), macOS `25.6.0`, Apple M4 Pro, on top of commit `ffbaf91`. `blenet.crc32` delegates to `std.hash.crc32` (carry-less folding on native builds); x86_64 numbers are measured by the `bench-linux` CI job.
 
 | Benchmark | Median ns/iter | p95 ns/iter | Peak RSS | Instr/iter | Cycles/iter | Allocs/iter | Heap bytes/iter |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| `bench.bench_crc32_1392` | 2718.6 | 3134.0 | 1.6 MiB | 11159 | 10148 | 0 | 0 |
-| `bench.bench_decode_datagram_32_commands` | 220.0 | 236.6 | 1.7 MiB | 4756.7 | 867.3 | 0 | 0 |
-| `bench.bench_handshake` | 1010.5 | 1057.0 | 1.8 MiB | 25800 | 4103.9 | 43 | 59280 |
-| `bench.bench_range_coder_1392` | 14812 | 15329 | 1.6 MiB | 229799 | 60745 | 0 | 0 |
-| `bench.bench_reliable_80000` | 14674 | 15524 | 2.5 MiB | 282212 | 56742 | 4 | 160296 |
-| `bench.bench_reliable_small_x100` | 11339 | 11912 | 1.9 MiB | 352377 | 45334 | 200 | 12800 |
-| `bench.bench_unreliable_1000_peers` | 139714 | 146408 | 4.6 MiB | 3911839 | 556517 | 2000 | 64000 |
+| `bench.bench_crc32_1392` | 22.88 | 24.90 | 1.5 MiB | 530.4 | 91.98 | 0 | 0 |
+| `bench.bench_crc32_1392_varied` | 26.51 | 27.43 | 1.5 MiB | 538.6 | 105.7 | 0 | 0 |
+| `bench.bench_decode_datagram_32_commands` | 226.1 | 236.9 | 1.6 MiB | 4757.8 | 884.0 | 0 | 0 |
+| `bench.bench_handshake` | 1086.8 | 1106.6 | 1.8 MiB | 25805 | 4331.7 | 43 | 59264 |
+| `bench.bench_range_coder_1392` | 15641 | 15929 | 1.6 MiB | 256519 | 62158 | 0 | 0 |
+| `bench.bench_reliable_80000` | 14821 | 15291 | 2.5 MiB | 276618 | 58173 | 4 | 160296 |
+| `bench.bench_reliable_small_x100` | 12204 | 12455 | 1.9 MiB | 347471 | 47960 | 200 | 12800 |
+| `bench.bench_unreliable_1000_peers` | 148403 | 158494 | 4.6 MiB | 3919695 | 583157 | 2000 | 64000 |
 
 ### Linux x86_64
 
-No baseline in the repository yet. Each `bench-linux` run on `main` uploads artifact `bench-linux-x86_64`, for example run `53093305718`; the next section says how it becomes the baseline.
+No baseline in the repository yet. Each `bench-linux` run on `main` measures x86_64 and uploads artifact `bench-linux-x86_64`; the next section says how it becomes the baseline.
 
 ## Regression gate and targets
 
