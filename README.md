@@ -25,7 +25,7 @@ v0.1.0 is the first tagged release. Blood is pre-alpha and makes no compatibilit
 | Item | Value |
 |---|---|
 | Upstream followed | `lsalzman/enet` commit `5aa1b68` (1.3.18 plus later fixes), also exported as `blenet.UPSTREAM_COMMIT` |
-| Blood toolchain | 0.0.28 |
+| Blood toolchain | 0.0.30 |
 | Codec modes in the interop matrix | plain, CRC32, range coder, CRC32 with range coder |
 | Package version | 0.1.0, tag `v0.1.0` |
 
@@ -57,8 +57,8 @@ Each CI platform also runs `blood check`, `blood lint` and `blood test`; Linux a
 - IPv6. The API takes `std.sys.SocketAddr`, which can hold IPv6, and `echo_client` binds `[::]` for an IPv6 server, but every test and matrix row uses IPv4.
 - Big-endian machines: no test has run on one.
 - C ENet versions other than `5aa1b68` as the remote peer.
-- Socket buffer sizes. `enet_host_create` sets `SO_RCVBUF` and `SO_SNDBUF` to 256 KiB; `Host.open` leaves the system defaults because `std.sys.Net` in Blood 0.0.28 has no setter for them.
-- Broadcast. `Host.open` calls `std.sys.Net.set_broadcast(socket, true)` (ignoring `ENOTSUP` because `std.sim.NetEnv` in Blood 0.0.28 returns it). [src/host_live_tests.blood](src/host_live_tests.blood) checks that sending to `255.255.255.255:19999` is not refused with permission denied (it accepts unreachable or address errors on hosts without a broadcast route); LAN broadcast delivery and replies are untested.
+- Socket buffer sizes. `enet_host_create` sets `SO_RCVBUF` and `SO_SNDBUF` to 256 KiB; `Host.open` leaves the system defaults because `std.sys.Net` in Blood 0.0.30 has no setter for them.
+- Broadcast. `Host.open` calls `std.sys.Net.set_broadcast(socket, true)` (ignoring `ENOTSUP` because `std.sim.NetEnv` in Blood 0.0.30 returns it). [src/host_live_tests.blood](src/host_live_tests.blood) checks that sending to `255.255.255.255:19999` is not refused with permission denied (it accepts unreachable or address errors on hosts without a broadcast route); LAN broadcast delivery and replies are untested.
 - Upstream packet loss statistics (`packetLoss`, `packetLossVariance`) are not ported, so `PeerInfo` has no loss figure.
 - Custom checksum and compressor hooks are covered by engine tests only; the C peer in the matrix knows only CRC32 and the range coder.
 
@@ -75,7 +75,7 @@ Or write the dependency into `package.blood` by hand. [`tools/ci/fetch-check.sh`
 ```text
 Package {
     name: "consumer"
-    toolchain: "0.0.28"
+    toolchain: "0.0.30"
     caps: [.Net, .Clock, .Random]
     deps: [Dep { name: "blenet", source: .Git { url: "https://github.com/ohmymex/blenet", tag: "v0.1.0" }, caps: [.Net, .Clock, .Random] }]
 }

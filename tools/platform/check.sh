@@ -72,12 +72,12 @@ else
 fi
 
 if ! command -v blood >/dev/null 2>&1; then
-    MISSING="${MISSING} blood(0.0.28)"
+    MISSING="${MISSING} blood(0.0.30)"
 else
     BLOOD_VER=$(blood --version 2>&1 || true)
     case "$BLOOD_VER" in
-        *0.0.28*) ;;
-        *) MISSING="${MISSING} blood(0.0.28,found:${BLOOD_VER})" ;;
+        *0.0.30*) ;;
+        *) MISSING="${MISSING} blood(0.0.30,found:${BLOOD_VER})" ;;
     esac
 fi
 

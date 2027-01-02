@@ -3,7 +3,7 @@
 # Actions steps. The version comes from BLOOD_VERSION, as in install-blood.sh.
 $ErrorActionPreference = 'Stop'
 
-if (-not $env:BLOOD_VERSION) { throw 'set BLOOD_VERSION, for example 0.0.28' }
+if (-not $env:BLOOD_VERSION) { throw 'set BLOOD_VERSION, for example 0.0.30' }
 $root = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { [System.IO.Path]::GetTempPath() }
 
 $archive = "blood-$env:BLOOD_VERSION-windows-x86_64.zip"

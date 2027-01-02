@@ -10,7 +10,7 @@ if [ "$#" -ne 1 ]; then
 fi
 
 platform="$1"
-version="${BLOOD_VERSION:?set BLOOD_VERSION, for example 0.0.28}"
+version="${BLOOD_VERSION:?set BLOOD_VERSION, for example 0.0.30}"
 archive="blood-$version-$platform.tar.gz"
 base="https://github.com/anomalyco/blood/releases/download/v$version"
 dest="$HOME/.local/blood"

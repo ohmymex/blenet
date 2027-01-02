@@ -124,7 +124,7 @@ blenet follows `lsalzman/enet` commit `5aa1b68` (2026-12-21, version 1.3.18 plus
 | `enet_initialize`, `enet_initialize_with_callbacks`, `enet_deinitialize` | `unix.c`, `win32.c`, `callbacks.c` | blenet keeps no global state and allocates through Blood, so there is nothing to set up or tear down. |
 | `enet_linked_version` | `callbacks.c` | `blenet.UPSTREAM_COMMIT` names the upstream commit; the package version is in `package.blood`. |
 | `enet_time_set` | `unix.c`, `win32.c` | The Host reads `std.sys.Clock`; tests provide a test or simulated clock layer instead of setting the time. |
-| `enet_socket_set_option` (`ENET_SOCKOPT_RCVBUF`, `ENET_SOCKOPT_SNDBUF`) | `unix.c`, `win32.c` | `Host.open` leaves the system defaults because `std.sys.Net` in Blood 0.0.28 has no setter for buffer sizes. `ENET_SOCKOPT_BROADCAST` is set via `std.sys.Net.set_broadcast` in `Host.open` (ignoring `ENOTSUP` for `std.sim.NetEnv`). |
+| `enet_socket_set_option` (`ENET_SOCKOPT_RCVBUF`, `ENET_SOCKOPT_SNDBUF`) | `unix.c`, `win32.c` | `Host.open` leaves the system defaults because `std.sys.Net` in Blood 0.0.30 has no setter for buffer sizes. `ENET_SOCKOPT_BROADCAST` is set via `std.sys.Net.set_broadcast` in `Host.open` (ignoring `ENOTSUP` for `std.sim.NetEnv`). |
 | `enet_socket_get_option` | `unix.c`, `win32.c` | The ENet host never calls it. `std.sys.Net` reports socket errors as `std.sys.IoError`. |
 | `enet_socket_listen`, `enet_socket_accept`, `enet_socket_connect`, `enet_socket_shutdown` | `unix.c`, `win32.c` | Socket helpers for applications; the ENet host never calls them on its UDP socket. |
 | `enet_socketset_select` | `unix.c`, `win32.c` | The Host waits on its one socket with `std.sys.Poll`. |
