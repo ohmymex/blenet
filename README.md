@@ -35,14 +35,14 @@ v0.1.1 is the current release; [CHANGELOG.md](CHANGELOG.md) lists what changed. 
 
 | Platform | Evidence | Matrix | Faults | Commit, date |
 |---|---|---|---|---|
-| Linux x86_64 | CI `ubuntu-24.04`: `blood-linux`, `interop-harness` | 22/22 | 16/16 | `a968984`, 2027-01-01 |
-| macOS arm64 | CI `macos-15`: `blood-macos`, `interop-harness-macos` | 22/22 | 16/16 | `a968984`, 2027-01-01 |
-| Windows x86_64 | CI `windows-2025`: `blood-windows`, `interop-harness-windows` | 22/22 | 16/16 | `a968984`, 2027-01-01 |
-| Linux x86_64 VPS, Kali rolling 2026.3 | `tools/platform/check.sh vps` report | 22/22 | 16/16 | `7caaaf2`, 2027-01-01 |
+| Linux x86_64 | CI `ubuntu-24.04`: `blood-linux`, `interop-harness` | 26/27, 1 XFAIL | 16/16 | `86c65bf`, 2027-01-02 |
+| macOS arm64 | CI `macos-15`: `blood-macos`, `interop-harness-macos` | 26/27, 1 XFAIL | 16/16 | `86c65bf`, 2027-01-02 |
+| Windows x86_64 | CI `windows-2025`: `blood-windows`, `interop-harness-windows` | 26/27, 1 XFAIL | 16/16 | `86c65bf`, 2027-01-02 |
+| Linux x86_64 VPS, Kali rolling 2026.3 | `tools/platform/check.sh vps` report for v0.1.0 on Blood 0.0.28 | 22/22 | 16/16 | `7caaaf2`, 2027-01-01 |
 | Linux arm64 | none | not tested | not tested | none |
 | WSL | none | not tested | not tested | none |
 
-Each CI platform also runs `blood check`, `blood lint` and `blood test`; Linux adds the VM suite and a 20-second fuzz pass per target. The VPS run passed `blood check`, `blood lint`, 268 native tests and 214 VM tests. Blood's own Windows support is experimental in 0.0.30. [docs/platforms.md](docs/platforms.md) has the manual check and the results.
+Each CI platform also runs `blood check`, `blood lint` and `blood test`; Linux adds the VM suite and a 20-second fuzz pass per target. The v0.1.0 VPS run on Blood 0.0.28 passed `blood check`, `blood lint`, 268 native tests and 214 VM tests. Blood's own Windows support is experimental in 0.0.30. [docs/platforms.md](docs/platforms.md) has the manual check and the results.
 
 ### Other evidence
 

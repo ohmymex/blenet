@@ -71,10 +71,10 @@ The client run invokes both `enet_peer client` and `blenet_peer client` against 
 
 | Platform | Source | Commit | Date | Matrix | Faults | Notes |
 |---|---|---|---|---|---|---|
-| Ubuntu x86_64 | CI (`blood-linux`, `interop-harness`) | `a968984` | 2027-01-01 | 22/22 | 16/16 | Also runs VM tests and 20 s fuzz per target |
-| macOS arm64 | CI (`blood-macos`, `interop-harness-macos`) | `a968984` | 2027-01-01 | 22/22 | 16/16 | Runs on `main` |
-| Windows x86_64 | CI (`blood-windows`, `interop-harness-windows`) | `a968984` | 2027-01-01 | 22/22 | 16/16 | Runs on `main`; a failure fails the run |
-| Linux VPS x86_64 | `blenet-report-vps-*.txt` | `7caaaf2` | 2027-01-01 | 22/22 | 16/16 | Kali GNU/Linux Rolling 2026.3, kernel 7.0.0-43, clang 21.1.8; `blood test` 268/268, VM 214/214; no remote UDP test. The report names `a3622087`, which became `7caaaf2` when history was rewritten on 2027-01-01 without code changes |
+| Ubuntu x86_64 | CI (`blood-linux`, `interop-harness`) | `86c65bf` | 2027-01-02 | 26/27, 1 XFAIL | 16/16 | Also runs VM tests (226/226) and 20 s fuzz per target; `blood test` 284/284 |
+| macOS arm64 | CI (`blood-macos`, `interop-harness-macos`) | `86c65bf` | 2027-01-02 | 26/27, 1 XFAIL | 16/16 | Runs on `main`; `blood test` 284/284 |
+| Windows x86_64 | CI (`blood-windows`, `interop-harness-windows`) | `86c65bf` | 2027-01-02 | 26/27, 1 XFAIL | 16/16 | Runs on `main`; a failure fails the run; `blood test` 284/284 |
+| Linux VPS x86_64 | `blenet-report-vps-*.txt` | `7caaaf2` | 2027-01-01 | 22/22 | 16/16 | v0.1.0 on Blood 0.0.28, not rerun for v0.1.1. Kali GNU/Linux Rolling 2026.3, kernel 7.0.0-43, clang 21.1.8; `blood test` 268/268, VM 214/214; no remote UDP test. The report names `a3622087`, which became `7caaaf2` when history was rewritten on 2027-01-01 without code changes |
 | Linux VPS arm64 | none | none | none | not tested | not tested | No report for v0.1.0 |
 | WSL | none | none | none | not tested | not tested | Skipped for v0.1.0 |
 
