@@ -4,6 +4,65 @@ priv fn live_now_ns() -> u64 needs { std.sys.Clock } {
     std.sys.Clock.now()
 }
 
+priv fn exchange_loopback(mut server: Host, mut client: Host, target: std.sys.SocketAddr) -> std.sys.SocketAddr
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error, std.sys.IoError }
+{
+    let cli_peer = client.connect(target, 2, 0)?
+    let srv_connected = false
+    let cli_connected = false
+    let srv_remote = std.sys.SocketAddr.unspecified(0)
+    let deadline = live_now_ns() + 3_000_000_000u64
+
+    while !(srv_connected && cli_connected) && live_now_ns() < deadline {
+        if client.service(5)? is .Some(.Connected { .. }) { cli_connected = true }
+        if server.service(5)? is .Some(.Connected { remote, .. }) {
+            srv_connected = true
+            srv_remote = remote
+        }
+    }
+    assert cli_connected && srv_connected
+
+    let big: Vec<u8> = Vec.with_capacity<u8>(5000)
+    for i in 0..5000 {
+        big.push(((i * 31 + 7) & 0xFF).to_u8())
+    }
+    client.send(cli_peer, 0, big, .Reliable)?
+
+    let got_big = false
+    while !got_big && live_now_ns() < deadline {
+        let _ = client.service(5)?
+        if server.service(5)? is .Some(.Received { channel, bytes, .. }) {
+            assert channel == 0
+            assert bytes == big
+            got_big = true
+        }
+    }
+    assert got_big
+
+    client.disconnect(cli_peer, 0x42)?
+    let cli_disc = false
+    let srv_disc = false
+    while !(cli_disc && srv_disc) && live_now_ns() < deadline {
+        if client.service(5)? is .Some(.Disconnected { reason: .Local, .. }) {
+            cli_disc = true
+        }
+        if server.service(5)? is .Some(.Disconnected { data: 0x42, reason: .Remote, .. }) {
+            srv_disc = true
+        }
+    }
+    assert cli_disc && srv_disc
+    srv_remote
+}
+
+priv layer V6Policy(only: bool): std.sys.Net needs { std.sys.Net } {
+    fn bind(fd: std.os.Fd, addr: std.sys.SocketAddr) fails { std.sys.IoError } {
+        if addr.is_v6() { std.sys.Net.set_v6_only(fd, only)? }
+        std.sys.Net.bind(fd, addr)?
+    }
+    ..
+}
+
 @tag("live", "native")
 test "two hosts exchange data over real loopback" {
     provide { std.sys.Host } {
@@ -12,46 +71,35 @@ test "two hosts exchange data over real loopback" {
         let client = Host.open(std.sys.SocketAddr.localhost(0), Config { peer_count: 1 })?
         defer { let _ = try client.close() }
 
-        let cli_peer = client.connect(server.local_addr(), 2, 0)?
-        let srv_connected = false
-        let cli_connected = false
-        let deadline = live_now_ns() + 3_000_000_000u64
+        let _ = exchange_loopback(mut server, mut client, server.local_addr())?
+    }
+}
 
-        while !(srv_connected && cli_connected) && live_now_ns() < deadline {
-            if client.service(5)? is .Some(.Connected { .. }) { cli_connected = true }
-            if server.service(5)? is .Some(.Connected { .. }) { srv_connected = true }
-        }
-        assert cli_connected && srv_connected
+@tag("live", "native")
+test "two hosts exchange data over IPv6 loopback" {
+    provide { std.sys.Host } {
+        let loopback = std.sys.SocketAddr.parse_ip("::1", 0)?
+        let server = Host.open(loopback, Config { peer_count: 4 })?
+        defer { let _ = try server.close() }
+        let client = Host.open(loopback, Config { peer_count: 1 })?
+        defer { let _ = try client.close() }
 
-        let big: Vec<u8> = Vec.with_capacity<u8>(5000)
-        for i in 0..5000 {
-            big.push(((i * 31 + 7) & 0xFF).to_u8())
-        }
-        client.send(cli_peer, 0, big, .Reliable)?
+        let remote = exchange_loopback(mut server, mut client, server.local_addr())?
+        assert remote.is_v6()
+    }
+}
 
-        let got_big = false
-        while !got_big && live_now_ns() < deadline {
-            let _ = client.service(5)?
-            if server.service(5)? is .Some(.Received { channel, bytes, .. }) {
-                assert channel == 0
-                assert bytes == big
-                got_big = true
-            }
-        }
-        assert got_big
+@tag("live", "native")
+test "dual-stack IPv6 server accepts an IPv4 client when V6ONLY is off" {
+    provide { std.sys.Host, V6Policy(false) } {
+        let server = Host.open(std.sys.SocketAddr.unspecified_v6(0), Config { peer_count: 4 })?
+        defer { let _ = try server.close() }
+        let client = Host.open(std.sys.SocketAddr.localhost(0), Config { peer_count: 1 })?
+        defer { let _ = try client.close() }
 
-        client.disconnect(cli_peer, 0x42)?
-        let cli_disc = false
-        let srv_disc = false
-        while !(cli_disc && srv_disc) && live_now_ns() < deadline {
-            if client.service(5)? is .Some(.Disconnected { reason: .Local, .. }) {
-                cli_disc = true
-            }
-            if server.service(5)? is .Some(.Disconnected { data: 0x42, reason: .Remote, .. }) {
-                srv_disc = true
-            }
-        }
-        assert cli_disc && srv_disc
+        let target = std.sys.SocketAddr.localhost(server.local_addr().port())
+        let remote = exchange_loopback(mut server, mut client, target)?
+        assert remote.is_v6()
     }
 }
 
