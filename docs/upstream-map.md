@@ -127,8 +127,9 @@ blenet follows `lsalzman/enet` commit `5aa1b68` (2026-12-21, version 1.3.18 plus
 | `enet_socket_get_option` | `unix.c`, `win32.c` | The ENet host never calls it. `std.sys.Net` reports socket errors as `std.sys.IoError`. |
 | `enet_socket_listen`, `enet_socket_accept`, `enet_socket_connect`, `enet_socket_shutdown` | `unix.c`, `win32.c` | Socket helpers for applications; the ENet host never calls them on its UDP socket. |
 | `enet_socketset_select` | `unix.c`, `win32.c` | The Host waits on its one socket with `std.sys.Poll`. |
-| `enet_address_set_host_ip`, `enet_address_get_host_ip` | `unix.c`, `win32.c` | Addresses are `std.sys.SocketAddr`: `parse_ip` and `text` convert IP text. |
-| `enet_address_set_host`, `enet_address_get_host` | `unix.c`, `win32.c` | Name lookup is `std.sys.Dns.resolve`. |
+| `enet_address_set_host_ip`, `enet_address_get_host_ip` | `unix.c`, `win32.c` | Addresses are `std.sys.SocketAddr`: `parse_ip(ip, port)` parses an IP literal with a port, and `addr.ip().text()` formats the IP without the port (`addr.text()` includes it). |
+| `enet_address_set_host` | `unix.c`, `win32.c` | Forward name lookup is `std.sys.Dns.resolve` followed by `std.sys.SocketAddr.parse_ip`; keep it outside the `service` loop (neither example calls DNS). |
+| `enet_address_get_host` | `unix.c`, `win32.c` | C runs a reverse DNS lookup and falls back to the numeric IP. `std.sys.Dns.resolve` is forward-only, so reverse DNS is left to the application. |
 | `enet_packet_resize` | `packet.c` | Packets cross the API as bytes: `send` copies a `[u8]` and `Event.Received` carries a `Vec<u8>`. |
 | `enet_host_compress`, `enet_host_compress_with_range_coder` | `host.c`, `compress.c` | Set `Config.compressor` (`.RangeCoder` or `.Custom`) before `Host.open`; it cannot change afterwards. |
 | `enet_host_channel_limit` | `host.c` | Set `Config.channel_limit` before `Host.open`. |

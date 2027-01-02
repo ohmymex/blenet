@@ -54,7 +54,8 @@ Each CI platform also runs `blood check`, `blood lint` and `blood test`; Linux a
 
 ### Not tested or not ported
 
-- IPv6. The API takes `std.sys.SocketAddr`, which can hold IPv6, and `echo_client` binds `[::]` for an IPv6 server, but every test and matrix row uses IPv4.
+- IPv6. [src/host_live_tests.blood](src/host_live_tests.blood) tests IPv6 loopback (`::1` to `::1`) and a dual-stack `[::]` server with `set_v6_only(false)` accepting an IPv4 client (handshake, 5000-byte reliable exchange, disconnect). OS default `V6ONLY` behavior is not tested (wrap `std.sys.Net.bind` to call `set_v6_only` when you need a fixed policy). The C interop matrix remains IPv4 only.
+- Link-local IPv6 `scope_id`. Peer matching compares IP and port without `scope_id`, and duplicate-peer checks compare IP only, so the same link-local address on two interfaces is treated as one peer. Observed in engine simulation; not tested on two physical interfaces.
 - Big-endian machines: no test has run on one.
 - C ENet versions other than `5aa1b68` as the remote peer.
 - Socket buffer sizes. `enet_host_create` sets `SO_RCVBUF` and `SO_SNDBUF` to 256 KiB; `Host.open` leaves the system defaults because `std.sys.Net` in Blood 0.0.30 has no setter for them.
@@ -291,6 +292,8 @@ Everything below is in the `blenet` namespace. In the tables, `needs` lists serv
 | `.Unsequenced { unreliable_fragments: bool }` | `ENET_PACKET_FLAG_UNSEQUENCED` | Not retransmitted and not ordered. |
 
 A packet larger than one fragment is sent as reliable fragments unless `unreliable_fragments` is `true`, which matches `ENET_PACKET_FLAG_UNRELIABLE_FRAGMENT`.
+
+`.Reliable` is always ordered per channel. ENet 1.3.x has no unordered reliable delivery; in `5aa1b68`, combining `ENET_PACKET_FLAG_RELIABLE | ENET_PACKET_FLAG_UNSEQUENCED` (as suggested in upstream issue #255) is still sent as ordered `SEND_RELIABLE` (`peer.c:202-208`).
 
 ### Config
 
