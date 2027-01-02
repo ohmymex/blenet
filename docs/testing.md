@@ -1,6 +1,6 @@
 # Testing blenet
 
-Run from the repository root with Blood 0.0.28. The root is a workspace: the `blenet` library plus the `examples`, `bench` and `tools/interop/blenet_peer` members. Commands without a path cover all of them. The default runner uses the VM for tape tests and native code for tests that read fixtures.
+Run from the repository root with Blood 0.0.30. The root is a workspace: the `blenet` library plus the `examples`, `bench` and `tools/interop/blenet_peer` members. Commands without a path cover all of them. The default runner uses the VM for tape tests and native code for tests that read fixtures.
 
 ```sh
 blood check
@@ -200,3 +200,40 @@ sh tools/platform/check.sh LABEL
 ```
 
 The script runs the Blood gates, `build.sh` and both matrices on a machine that CI does not cover, such as a Linux VPS or WSL, and writes a report file. [platforms.md](platforms.md) has the prerequisites, the optional two-machine test and the results.
+
+## Moving the toolchain pin
+
+Blood's toolchain version is pinned in `workspace.blood` and echoed in CI, scripts and docs. When moving from version `Y` to `X`:
+
+1. Install `X` and run `pkg update` and `rewrite` with the `X` binary directly (`BLOOD_TOOLCHAIN=local` runs whichever binary you invoke, so calling `blood` while `Y` is the default would run `Y`). `rewrite --to X` updates the `workspace.blood` pin itself and refuses a dirty tree without `--allow-dirty`, so pass `--allow-dirty` after `pkg update` writes `package.lock` (or commit `package.lock` first):
+
+   ```sh
+   blood toolchain install X
+   BLOOD_TOOLCHAIN=local ~/.blood/toolchains/vX/blood pkg update
+   BLOOD_TOOLCHAIN=local ~/.blood/toolchains/vX/blood rewrite --to X --from Y --apply --allow-dirty
+   blood load .
+   ```
+
+2. Run the gates:
+
+   ```sh
+   blood check
+   blood lint
+   blood test
+   blood test --engine vm --skip-tag fs,native,sim,live
+   sh tools/ci/readme-snippets.sh
+   ```
+
+3. Re-check any stdlib caveats (such as `std.sys.Net` socket buffer setters and `std.sim.NetEnv.set_broadcast` returning `ENOTSUP`), then update the active toolchain version in:
+   - `.github/workflows/ci.yml` (`BLOOD_VERSION`)
+   - `tools/ci/install-blood.sh` (usage example)
+   - `tools/ci/install-blood.ps1` (error example)
+   - `tools/ci/fetch-check.sh` (default `BLOOD_VERSION`)
+   - `tools/platform/check.sh` (version check)
+   - `README.md` (status table, stdlib caveats, consumer snippet `toolchain` line)
+   - `docs/platforms.md` (prerequisite line)
+   - `docs/testing.md` (opening version line)
+   - `docs/upstream-map.md` (`ENET_SOCKOPT_RCVBUF`/`ENET_SOCKOPT_SNDBUF` row)
+
+   Leave dated historical results on the version they ran on.
+4. Verify a consumer fetch from outside the workspace with `sh tools/ci/fetch-check.sh "file://$PWD" --rev "$(git rev-parse HEAD)"` (CI runs the `consumer-fetch` job against GitHub on every push).

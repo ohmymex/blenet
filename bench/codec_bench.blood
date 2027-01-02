@@ -68,6 +68,22 @@ pub fn bench_crc32_1392(mut b: std.perf.Bencher) -> u64 {
     acc
 }
 
+/// CRC32 over 1392 bytes with one byte mutated per step so the call cannot be hoisted out of the loop.
+pub fn bench_crc32_1392_varied(mut b: std.perf.Bencher) -> u64 {
+    let datagram: Vec<u8> = Vec.with_capacity(1392)
+    for i in 0u64..1392 {
+        datagram.push(((i * 31 + 7) & 0xFF).to_u8())
+    }
+    let acc: u64 = 0
+    let k: u64 = 0
+    while b.step() {
+        datagram[k % 1392] = (k & 0xFF).to_u8()
+        k += 1
+        acc = acc ^ blenet.crc32(datagram).to_u64()
+    }
+    acc
+}
+
 pub fn bench_range_coder_1392(mut b: std.perf.Bencher) -> u64 {
     let payload = repeating_payload_1392()
     let rc = blenet.compress.RangeCoder.new()

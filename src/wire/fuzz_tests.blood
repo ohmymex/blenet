@@ -60,13 +60,28 @@ test "fuzz: header and command cursor never trap" (seed: u64, mut t: std.Tape) {
     let _ = scan_commands(datagram)
 }
 
+priv fn ref_crc32_ieee(bytes: [u8]) -> u32 {
+    let crc: u32 = 0xFFFFFFFF
+    for byte in bytes {
+        crc ^= byte.to_u32()
+        for _ in 0..8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0xEDB88320
+            } else {
+                crc = crc >> 1
+            }
+        }
+    }
+    crc ^ 0xFFFFFFFF
+}
+
 test "fuzz: CRC32 matches IEEE across buffer splits" (seed: u64, mut t: std.Tape) {
     let bytes = wire_bytes(mut t)
     let cut = t.pick(bytes.len() + 1)
     let crc = blenet.Crc32.new()
     crc.update(bytes[..cut])
     crc.update(bytes[cut..])
-    let expected = std.hash.crc32(bytes)
+    let expected = ref_crc32_ieee(bytes)
     assert crc.finish() == expected
     assert blenet.crc32(bytes) == expected
 }

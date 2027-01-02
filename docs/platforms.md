@@ -8,7 +8,7 @@ Linux VPS (x86_64 and arm64) and WSL are checked manually with `tools/platform/c
 
 Prerequisites:
 
-- `blood` 0.0.28 in `PATH` (`blood --version` must include `0.0.28`)
+- `blood` 0.0.30 in `PATH` (`blood --version` must include `0.0.30`)
 - `cc` or `clang` in `PATH` (override with `CC`)
 - `git` in `PATH`
 

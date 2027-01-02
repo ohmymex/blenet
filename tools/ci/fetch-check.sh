@@ -29,7 +29,7 @@ case "$url$ref" in
         ;;
 esac
 
-toolchain="${BLOOD_VERSION:-0.0.28}"
+toolchain="${BLOOD_VERSION:-0.0.30}"
 dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
 

@@ -8,7 +8,7 @@ permissions:
   contents: read
 
 env:
-  BLOOD_VERSION: "0.0.28"
+  BLOOD_VERSION: "0.0.30"
 
 jobs:
   blood-linux:
@@ -149,3 +149,12 @@ jobs:
         with:
           name: bench-linux-x86_64
           path: ${{ runner.temp }}/linux-x86_64
+
+  consumer-fetch:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install Blood
+        run: sh tools/ci/install-blood.sh linux-x86_64
+      - name: Fetch blenet as a consumer package
+        run: sh tools/ci/fetch-check.sh "https://github.com/${{ github.repository }}" --rev "${{ github.sha }}"
