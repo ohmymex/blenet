@@ -20,18 +20,18 @@ blenet is ENet for the [Blood](https://blood-lang.org/) language: reliable, orde
 
 ## Status
 
-v0.1.0 is the first tagged release. Blood is pre-alpha and makes no compatibility promise before 1.0, so a new toolchain can force changes to blenet; the toolchain is pinned in `workspace.blood`.
+v0.1.1 is the current release; [CHANGELOG.md](CHANGELOG.md) lists what changed. Blood is pre-alpha and makes no compatibility promise before 1.0, so a new toolchain can force changes to blenet; the toolchain is pinned in `workspace.blood`.
 
 | Item | Value |
 |---|---|
 | Upstream followed | `lsalzman/enet` commit `5aa1b68` (1.3.18 plus later fixes), also exported as `blenet.UPSTREAM_COMMIT` |
 | Blood toolchain | 0.0.30 |
 | Codec modes in the interop matrix | plain, CRC32, range coder, CRC32 with range coder |
-| Package version | 0.1.0, tag `v0.1.0` |
+| Package version | 0.1.1, tag `v0.1.1` |
 
 ### Interop with C ENet
 
-[`tools/interop/matrix.sh`](tools/interop/README.md) runs every client and server pairing of blenet's `blenet_peer` and the C reference peer `enet_peer`, built from `5aa1b68`, on loopback in each codec mode, so blenet talks to C in both directions. A row passes when the server logs a small reliable message, a 5000-byte fragmented reliable message, an unreliable message and an unsequenced message with their channels and flags, the client gets all four echoes, and both sides see the disconnect. Plain mode adds `disconnect_later` and `disconnect_now` rows for each pairing that includes the C peer, for 22 rows in total. With `--faults`, a relay drops 5% of datagrams, duplicates 5% of the rest and delays each copy by 5 to 25 ms; the client sends 200 more reliable messages and must get each echo exactly once, in order per channel (16 rows).
+[`tools/interop/matrix.sh`](tools/interop/README.md) runs every client and server pairing of blenet's `blenet_peer` and the C reference peer `enet_peer`, built from `5aa1b68`, on loopback in each codec mode, so blenet talks to C in both directions. A row passes when the server logs a small reliable message, a 5000-byte fragmented reliable message, an unreliable message and an unsequenced message with their channels and flags, the client gets all four echoes, and both sides see the disconnect. Plain mode adds `disconnect_later` and `disconnect_now` rows for each pairing that includes the C peer. Five CRC32 rows at MTU 4092 and 4096 fill a batch up to the checksum (one expects C to send an oversized datagram, see [tools/interop/README.md](tools/interop/README.md)), for 27 rows in total. With `--faults`, a relay drops 5% of datagrams, duplicates 5% of the rest and delays each copy by 5 to 25 ms; the client sends 200 more reliable messages and must get each echo exactly once, in order per channel (16 rows).
 
 | Platform | Evidence | Matrix | Faults | Commit, date |
 |---|---|---|---|---|
@@ -65,10 +65,10 @@ Each CI platform also runs `blood check`, `blood lint` and `blood test`; Linux a
 
 ## Install
 
-Add blenet `v0.1.0` to your package:
+Add blenet `v0.1.1` to your package:
 
 ```sh
-blood pkg add github:ohmymex/blenet@v0.1.0 --caps Net,Clock,Random
+blood pkg add github:ohmymex/blenet@v0.1.1 --caps Net,Clock,Random
 ```
 
 Or write the dependency into `package.blood` by hand. [`tools/ci/fetch-check.sh`](tools/ci/fetch-check.sh) writes this manifest, with the URL and tag it is given, into a new consumer package and runs `blood pkg lock` and `blood check` there:
@@ -78,7 +78,7 @@ Package {
     name: "consumer"
     toolchain: "0.0.30"
     caps: [.Net, .Clock, .Random]
-    deps: [Dep { name: "blenet", source: .Git { url: "https://github.com/ohmymex/blenet", tag: "v0.1.0" }, caps: [.Net, .Clock, .Random] }]
+    deps: [Dep { name: "blenet", source: .Git { url: "https://github.com/ohmymex/blenet", tag: "v0.1.1" }, caps: [.Net, .Clock, .Random] }]
 }
 ```
 
