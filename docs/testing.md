@@ -203,18 +203,18 @@ The script runs the Blood gates, `build.sh` and both matrices on a machine that 
 
 ## Moving the toolchain pin
 
-Blood's toolchain version is pinned in `workspace.blood` and echoed in CI, scripts and docs (the next Blood release uses the name `2027.1.1`). When moving from version `Y` to `X`:
+Blood's toolchain version is pinned in `workspace.blood` and echoed in CI, scripts and docs. When moving from version `Y` to `X`:
 
-1. Update `toolchain` in `workspace.blood` to `X`.
-2. Run:
+1. Install `X` and run `pkg update` and `rewrite` with the `X` binary directly (`BLOOD_TOOLCHAIN=local` runs whichever binary you invoke, so calling `blood` while `Y` is the default would run `Y`). `rewrite --to X` updates the `workspace.blood` pin itself and refuses a dirty tree without `--allow-dirty`, so pass `--allow-dirty` after `pkg update` writes `package.lock` (or commit `package.lock` first):
 
    ```sh
-   BLOOD_TOOLCHAIN=local blood pkg update
-   BLOOD_TOOLCHAIN=local blood rewrite --to X --from Y --apply
+   blood toolchain install X
+   BLOOD_TOOLCHAIN=local ~/.blood/toolchains/vX/blood pkg update
+   BLOOD_TOOLCHAIN=local ~/.blood/toolchains/vX/blood rewrite --to X --from Y --apply --allow-dirty
    blood load .
    ```
 
-3. Run the gates:
+2. Run the gates:
 
    ```sh
    blood check
@@ -224,8 +224,7 @@ Blood's toolchain version is pinned in `workspace.blood` and echoed in CI, scrip
    sh tools/ci/readme-snippets.sh
    ```
 
-4. Re-check any stdlib caveats (such as `std.sys.Net` socket buffer setters and `std.sim.NetEnv.set_broadcast` returning `ENOTSUP`), then update the active toolchain version in:
-   - `workspace.blood`
+3. Re-check any stdlib caveats (such as `std.sys.Net` socket buffer setters and `std.sim.NetEnv.set_broadcast` returning `ENOTSUP`), then update the active toolchain version in:
    - `.github/workflows/ci.yml` (`BLOOD_VERSION`)
    - `tools/ci/install-blood.sh` (usage example)
    - `tools/ci/install-blood.ps1` (error example)
@@ -237,4 +236,4 @@ Blood's toolchain version is pinned in `workspace.blood` and echoed in CI, scrip
    - `docs/upstream-map.md` (`ENET_SOCKOPT_RCVBUF`/`ENET_SOCKOPT_SNDBUF` row)
 
    Leave dated historical results on the version they ran on.
-5. Verify a consumer fetch from outside the workspace with `sh tools/ci/fetch-check.sh "file://$PWD" --rev "$(git rev-parse HEAD)"` (CI runs the `consumer-fetch` job against GitHub on every push).
+4. Verify a consumer fetch from outside the workspace with `sh tools/ci/fetch-check.sh "file://$PWD" --rev "$(git rev-parse HEAD)"` (CI runs the `consumer-fetch` job against GitHub on every push).
