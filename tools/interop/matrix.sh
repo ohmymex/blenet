@@ -28,7 +28,7 @@ base=${MATRIX_PORT:-17300}
 seed=${MATRIX_SEED:-1}
 case "$base" in 0*|*[!0-9]*) usage 2 >&2 ;; esac
 case "$seed" in 0?*|*[!0-9]*) usage 2 >&2 ;; esac
-[ "$base" -le 65493 ] && [ "$seed" -le 9223372036854775792 ] || usage 2 >&2
+[ "$base" -le 65483 ] && [ "$seed" -le 9223372036854775792 ] || usage 2 >&2
 
 executable() {
     if [ -x "$bin/$1" ]; then
@@ -74,10 +74,24 @@ check_echoes() {
     has_line client 'small=1 big=1 unreliable=1 unsequenced=1 disconnected=1' &&
     wait_line server 'disconnect peer=[0-9]+' "$server_pid" 20 &&
     has_line server 'connect peer=[0-9]+' &&
-    has_line server 'recv ch=0 len=13 flags=1' &&
-    has_line server 'recv ch=0 len=5000 flags=1' &&
+    has_line server "recv ch=0 len=$1 flags=1" &&
+    has_line server "recv ch=0 len=$2 flags=1" &&
     has_line server 'recv ch=1 len=10 flags=0' &&
     has_line server 'recv ch=1 len=11 flags=2'
+}
+
+check_oversize() {
+    # Only the C sender's 4100-byte batch is expected to fail. The other
+    # channel and the disconnect must still make a round trip.
+    [ "$client_rc" -eq 1 ] &&
+    has_line client 'batch datagrams=1 bytes=4100' &&
+    has_line client 'burst=0/0 order=ok dup=0' &&
+    has_line client 'small=0 big=0 unreliable=1 unsequenced=1 disconnected=1' &&
+    wait_line server 'disconnect peer=[0-9]+' "$server_pid" 20 &&
+    has_line server 'connect peer=[0-9]+' &&
+    has_line server 'recv ch=1 len=10 flags=0' &&
+    has_line server 'recv ch=1 len=11 flags=2' &&
+    ! grep -q '^recv ch=0 ' "$logs/server"
 }
 
 check_faults() {
@@ -109,17 +123,39 @@ run_row() {
         relay_pid=$!
         wait_line relay "relay listening $port" "$relay_pid" 50 || return 1
         set -- "$@" --burst 200 --wait-ms 35000
+    elif [ "$fill" -eq 1 ]; then
+        set -- "$@" --fill-mtu
+        if [ "$oversize" -eq 1 ]; then set -- "$@" --wait-ms 1000; fi
     elif [ -n "$disconnect" ]; then
         set -- "$@" --disconnect "$disconnect"
     fi
-    "$client" client 127.0.0.1 "$port" "$@" >"$logs/client" 2>&1 || return 1
+    client_rc=0
+    "$client" client 127.0.0.1 "$port" "$@" >"$logs/client" 2>&1 || client_rc=$?
     has_line client connected || return 1
-    if [ "$faults" -eq 1 ]; then check_faults; else check_echoes; fi
+    if [ -n "$mtu" ]; then has_line client "mtu=$mtu" || return 1; fi
+    if [ "$oversize" -eq 1 ]; then
+        check_oversize
+        return
+    fi
+    [ "$client_rc" -eq 0 ] || return 1
+    if [ "$faults" -eq 1 ]; then
+        check_faults
+    elif [ "$fill" -eq 1 ]; then
+        if [ "$mtu" -eq 4092 ]; then
+            has_line client 'batch datagrams=1 bytes=4096' || return 1
+        else
+            has_line client 'batch datagrams=2 bytes=4108' || return 1
+        fi
+        check_echoes 20 "$((mtu - 36))"
+    else
+        check_echoes 13 5000
+    fi
 }
 
 passed=0
 failed=0
 skipped=0
+xfail=0
 k=-1
 summary=${GITHUB_STEP_SUMMARY:-}
 if [ -n "$summary" ]; then
@@ -136,6 +172,8 @@ row() {
     server=$enet
     if [ "$1" = blenet ]; then client=$blenet; fi
     if [ "$2" = blenet ]; then server=$blenet; fi
+    oversize=0
+    if [ "$fill" -eq 1 ] && [ "$mtu" = 4096 ] && [ "$1" = enet_peer ]; then oversize=1; fi
 
     if [ -z "$blenet" ] && [ "$required" -eq 0 ] && { [ "$1" = blenet ] || [ "$2" = blenet ]; }; then
         status=SKIP
@@ -146,8 +184,13 @@ row() {
         : >"$logs/client"
         : >"$logs/relay"
         if run_row "$@"; then
-            status=PASS
-            passed=$((passed + 1))
+            if [ "$oversize" -eq 1 ]; then
+                status="XFAIL (C sends 4100 bytes into a 4096-byte buffer)"
+                xfail=$((xfail + 1))
+            else
+                status=PASS
+                passed=$((passed + 1))
+            fi
         else
             status=FAIL
             failed=$((failed + 1))
@@ -176,6 +219,8 @@ pairs() {
 }
 
 disconnect=
+mtu=
+fill=0
 mode=plain; pairs
 mode=crc; pairs --crc
 mode=rc; pairs --rc
@@ -183,10 +228,20 @@ mode=crc-rc; pairs --crc --rc
 if [ "$faults" -eq 0 ]; then
     mode=plain
     for disconnect in later now; do pairs; done
+    disconnect=
+    mtu=4096
+    mode=crc-mtu4096
+    row enet_peer blenet --crc --mtu "$mtu"
+    fill=1
+    for mtu in 4092 4096; do
+        mode="crc-mtu$mtu-full"
+        row blenet enet_peer --crc --mtu "$mtu"
+        row enet_peer blenet --crc --mtu "$mtu"
+    done
 fi
 
-echo "matrix: $passed passed, $failed failed, $skipped skipped"
-if [ "$((passed + failed + skipped))" -eq 0 ]; then
+echo "matrix: $passed passed, $failed failed, $skipped skipped, $xfail XFAIL"
+if [ "$((passed + failed + skipped + xfail))" -eq 0 ]; then
     echo "no rows matched '$only'" >&2
     exit 2
 fi

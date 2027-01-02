@@ -8,8 +8,8 @@
 
 typedef struct {
     const char *hostname;
-    unsigned port, burst, wait_ms, disconnect_ms;
-    int crc, rc;
+    unsigned port, burst, wait_ms, disconnect_ms, mtu;
+    int crc, rc, fill_mtu;
     enum { GRACEFUL, LATER, NOW } disconnect;
 } Options;
 
@@ -34,6 +34,10 @@ static int parse_options(Options *o, int argc, char **argv) {
         const char *arg = argv[i++];
         if (!strcmp(arg, "--crc")) o->crc = 1;
         else if (!strcmp(arg, "--rc")) o->rc = 1;
+        else if (!strcmp(arg, "--mtu")) {
+            if (i == argc || !number(argv[i++], &o->mtu) ||
+                o->mtu < ENET_PROTOCOL_MINIMUM_MTU || o->mtu > ENET_PROTOCOL_MAXIMUM_MTU) return 0;
+        } else if (o->hostname && !strcmp(arg, "--fill-mtu")) o->fill_mtu = 1;
         else if (!o->hostname || i == argc) return 0;
         else if (!strcmp(arg, "--burst")) {
             if (!number(argv[i++], &o->burst)) return 0;
@@ -86,6 +90,9 @@ static int run_server(ENetHost *host, unsigned port) {
                 fprintf(stderr, "server: cannot queue echo\n");
                 return 1;
             }
+            // Do not let C reassemble a split client batch into one oversized echo.
+            if (host->checksum && event.peer->mtu > ENET_PROTOCOL_MAXIMUM_MTU - sizeof(enet_uint32))
+                enet_host_flush(host);
             break;
         }
         case ENET_EVENT_TYPE_DISCONNECT:
@@ -108,27 +115,39 @@ static size_t burst_message(unsigned i, enet_uint8 *bytes) {
     return size;
 }
 
-static int send_messages(ENetPeer *peer, unsigned burst) {
-    for (size_t i = 0; i < sizeof big; i++) big[i] = (enet_uint8)(i * 31 + 7);
-    if (!send_packet(peer, 0, "hello, blenet", 13, ENET_PACKET_FLAG_RELIABLE) ||
-        !send_packet(peer, 0, big, sizeof big, ENET_PACKET_FLAG_RELIABLE) ||
-        !send_packet(peer, 1, "unreliable", 10, 0) ||
-        !send_packet(peer, 1, "unsequenced", 11, ENET_PACKET_FLAG_UNSEQUENCED)) return 0;
-
-    enet_uint8 bytes[3000];
-    for (unsigned i = 0; i < burst; i++) {
-        size_t size = burst_message(i, bytes);
-        if (!send_packet(peer, i % 2, bytes, size, ENET_PACKET_FLAG_RELIABLE)) return 0;
-    }
-    return 1;
-}
-
 typedef struct {
     int small_ok, big, unreliable, unsequenced;
     unsigned total, received, next[2], duplicates;
     int bad;
     enet_uint8 *seen;
+    const char *hello;
+    size_t big_len;
 } Echoes;
+
+static int send_messages(ENetPeer *peer, const Options *o, Echoes *e) {
+    for (size_t i = 0; i < sizeof big; i++) big[i] = (enet_uint8)(i * 31 + 7);
+    e->hello = o->fill_mtu ? "hello, blenet (mtu)!" : "hello, blenet";
+    // Four bytes of header and two six-byte SEND_RELIABLE commands precede the payloads.
+    e->big_len = o->fill_mtu ? peer->mtu - 16 - strlen(e->hello) : sizeof big;
+    ENetHost *host = peer->host;
+    if (o->fill_mtu) enet_host_flush(host);
+    enet_uint32 packets = host->totalSentPackets, bytes_sent = host->totalSentData;
+    if (!send_packet(peer, 0, e->hello, strlen(e->hello), ENET_PACKET_FLAG_RELIABLE) ||
+        !send_packet(peer, 0, big, e->big_len, ENET_PACKET_FLAG_RELIABLE)) return 0;
+    if (o->fill_mtu) {
+        enet_host_flush(host);
+        printf("batch datagrams=%u bytes=%u\n", host->totalSentPackets - packets, host->totalSentData - bytes_sent);
+    }
+    if (!send_packet(peer, 1, "unreliable", 10, 0) ||
+        !send_packet(peer, 1, "unsequenced", 11, ENET_PACKET_FLAG_UNSEQUENCED)) return 0;
+
+    enet_uint8 bytes[3000];
+    for (unsigned i = 0; i < o->burst; i++) {
+        size_t size = burst_message(i, bytes);
+        if (!send_packet(peer, i % 2, bytes, size, ENET_PACKET_FLAG_RELIABLE)) return 0;
+    }
+    return 1;
+}
 
 static void record_burst(Echoes *e, unsigned channel, const ENetPacket *p) {
     enet_uint32 id;
@@ -156,12 +175,12 @@ static void record_burst(Echoes *e, unsigned channel, const ENetPacket *p) {
 
 static void record_echo(Echoes *e, unsigned channel, const ENetPacket *p) {
     printf("echo ch=%u len=%zu\n", channel, p->dataLength);
-    if (!channel && p->flags == ENET_PACKET_FLAG_RELIABLE && p->dataLength == 13 &&
-        !memcmp(p->data, "hello, blenet", 13)) {
+    if (!channel && p->flags == ENET_PACKET_FLAG_RELIABLE && p->dataLength == strlen(e->hello) &&
+        !memcmp(p->data, e->hello, p->dataLength)) {
         if (e->small_ok) e->bad = 1;
         e->small_ok = 1;
-    } else if (!channel && p->flags == ENET_PACKET_FLAG_RELIABLE && p->dataLength == sizeof big &&
-               !memcmp(p->data, big, sizeof big)) {
+    } else if (!channel && p->flags == ENET_PACKET_FLAG_RELIABLE && p->dataLength == e->big_len &&
+               !memcmp(p->data, big, e->big_len)) {
         if (!e->small_ok || e->big) e->bad = 1;
         e->big = 1;
     } else if (channel == 1 && !p->flags && p->dataLength == 10 && !memcmp(p->data, "unreliable", 10)) {
@@ -191,7 +210,7 @@ static int complete(const Echoes *e) {
 }
 
 static int exchange(ENetPeer *peer, const Options *o, Echoes *e) {
-    if (!send_messages(peer, o->burst)) {
+    if (!send_messages(peer, o, e)) {
         fprintf(stderr, "client: cannot queue messages\n");
         return 0;
     }
@@ -244,6 +263,7 @@ static int run_client(ENetHost *host, ENetAddress *address, const Options *o) {
         return 1;
     }
     printf("connected\n");
+    printf("mtu=%u\n", peer->mtu);
 
     Echoes e = { .total = o->burst, .next = {0, 1} };
     if (e.total) {
@@ -262,10 +282,10 @@ static int run_client(ENetHost *host, ENetAddress *address, const Options *o) {
 }
 
 int main(int argc, char **argv) {
-    Options o = { .wait_ms = 5000, .disconnect_ms = 3000 };
+    Options o = { .wait_ms = 5000, .disconnect_ms = 3000, .mtu = ENET_HOST_DEFAULT_MTU };
     if (!parse_options(&o, argc, argv)) {
-        fprintf(stderr, "usage: enet_peer server PORT [--crc] [--rc]\n"
-                        "       enet_peer client HOST PORT [--crc] [--rc] [--burst N] [--wait-ms N]\n"
+        fprintf(stderr, "usage: enet_peer server PORT [--crc] [--rc] [--mtu N]\n"
+                        "       enet_peer client HOST PORT [--crc] [--rc] [--mtu N] [--fill-mtu] [--burst N] [--wait-ms N]\n"
                         "                        [--disconnect graceful|later|now]\n");
         return 2;
     }
@@ -274,6 +294,7 @@ int main(int argc, char **argv) {
     ENetAddress address = { .host = ENET_HOST_ANY, .port = (enet_uint16)o.port };
     ENetHost *host = enet_host_create(o.hostname ? NULL : &address, o.hostname ? 1 : 32, 2, 0, 0);
     if (!host) { fprintf(stderr, "enet_host_create failed\n"); return 1; }
+    host->mtu = o.mtu;
     if (o.crc) host->checksum = enet_crc32;
     if (o.rc && enet_host_compress_with_range_coder(host) != 0) {
         fprintf(stderr, "cannot enable range coder\n");

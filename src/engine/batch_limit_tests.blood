@@ -1,0 +1,151 @@
+namespace blenet
+
+priv fn batch_pair(server_mtu: u32, client_mtu: u32, checksum: Checksum, compressor: Compressor) -> (TestNet, PeerId) {
+    let net = testnet_new(3, 1000, Faults {})
+    let server = testnet_add(mut net, Config {
+        peer_count: 1, instance_tag: 1, mtu: server_mtu, checksum, compressor,
+    })
+    let client = testnet_add(mut net, Config {
+        peer_count: 1, instance_tag: 2, mtu: client_mtu, checksum, compressor,
+    })
+    let id = testnet_connect(mut net, client, server, 1, 0)
+    testnet_run_until(mut net, 1100)
+    for node in mut net.nodes {
+        assert node.events.len() == 1 && node.events[0] is .Connected { .. }
+        node.events.clear()
+    }
+    net.log.clear()
+    (move net, id)
+}
+
+priv fn check_batch(mut net: TestNet, id: PeerId, first: [u8], second: [u8], delivery: Delivery) -> u64 fails { Error } {
+    net.nodes[CLIENT].engine.send(id, 0, first, delivery)?
+    net.nodes[CLIENT].engine.send(id, 0, second, delivery)?
+    testnet_run_until(mut net, 1400)
+    let sent = 0u64
+    for r in net.log {
+        assert r.bytes.len() <= blenet.wire.MAXIMUM_MTU.to_u64()
+        if r.from == CLIENT { sent += 1 }
+    }
+    let events = net.nodes[SERVER].events
+    assert events.len() == 2
+    assert events[0] is .Received { channel: 0, bytes, delivery: d, .. } && bytes == first && d == delivery
+    assert events[1] is .Received { channel: 0, bytes, delivery: d, .. } && bytes == second && d == delivery
+    assert net.nodes[CLIENT].events.is_empty()
+    assert net.nodes[CLIENT].engine.queued_bytes == 0
+    sent
+}
+
+test "a full reliable batch fits the receive buffer with and without CRC" {
+    for m in [576u32, 1392u32, 4092u32, 4093u32, 4094u32, 4095u32, 4096u32] {
+        for crc in [false, true] {
+            let checksum: Checksum = if crc { .Crc32 } else { .Off }
+            let (net, id) = batch_pair(m, m, checksum, .Off)
+            // A four-byte header, two six-byte commands and 20 bytes leave M - 36.
+            let big = Vec.filled(m.to_u64() - 36, 1u8)
+            let sent = check_batch(mut net, id, big, Vec.filled(20, 2u8), .Reliable)?
+            if crc && m > 4092 {
+                assert sent == 2
+            } else {
+                let slot = if crc { 4u64 } else { 0u64 }
+                assert sent == 1 && net.log[0].bytes.len() == m.to_u64() + slot
+            }
+            // Run past the default reliable timeout, including any retries.
+            testnet_run_until(mut net, 34000)
+            assert net.nodes[CLIENT].events.is_empty() && net.nodes[SERVER].events.len() == 2
+        }
+    }
+}
+
+test "a custom checksum takes the same four bytes as CRC" {
+    let (net, id) = batch_pair(4096, 4096, .Custom(fixed_checksum), .Off)
+    assert check_batch(mut net, id, Vec.filled(4060, 1u8), Vec.filled(20, 2u8), .Reliable)? == 2
+    assert fixture_decode(net.log[0].bytes, true).checksum == .Some(0x11223344)
+}
+
+test "packing uses the negotiated peer MTU even when the host allows 4096" {
+    let (net, id) = batch_pair(1200, 4096, .Crc32, .Off)
+    assert net.nodes[CLIENT].engine.peer_info(id)?.mtu == 1200
+    assert check_batch(mut net, id, Vec.filled(1165, 1u8), Vec.filled(20, 2u8), .Reliable)? == 2
+}
+
+test "the range coder gets bounded batches even when it falls back to raw bytes" {
+    for compressible in [true, false] {
+        let (net, id) = batch_pair(4096, 4096, .Crc32, .RangeCoder)
+        let payload = Vec.filled(4060, 1u8)
+        if !compressible {
+            let rng = Rng { state: 7 }
+            for b in mut payload { b = rng_next(mut rng).to_u8() }
+        }
+        assert check_batch(mut net, id, payload, Vec.filled(20, 2u8), .Reliable)? == 2
+        let decoded = blenet.wire.read_header(net.log[0].bytes, true)?
+        assert decoded.header.compressed == compressible
+    }
+}
+
+test "two unreliable commands split before their checksum overflows the buffer" {
+    let (net, id) = batch_pair(4096, 4096, .Crc32, .Off)
+    let delivery = Delivery.Unreliable { unreliable_fragments: false }
+    assert check_batch(mut net, id, Vec.filled(4056, 1u8), Vec.filled(20, 2u8), delivery)? == 2
+}
+
+test "an automatic ping follows ACKs and data only when the checksum still fits" {
+    for len in [4060u64, 4064u64] {
+        let e = Engine.new(Config { peer_count: 1, mtu: 4096, checksum: .Crc32 })?
+        let id = fixture_connect(mut e, 0, fixture_addr(9000), 1, 42)
+        fixture_queue_ack(mut e, 0, 0, 7, 123)
+        fixture_queue_ack(mut e, 0, 0, 8, 124)
+        e.send(id, 0, Vec.filled(len, 3u8), .Unreliable { unreliable_fragments: false })?
+        let tx = TxQueue.new()
+        e.flush(1000, mut tx)
+        assert tx.len() == 1
+        let d = fixture_decode(tx.datagram(0), true)
+        assert d.commands[0].body is .Acknowledge { .. } && d.commands[1].body is .Acknowledge { .. }
+        assert d.commands[2].body is .SendUnreliable { .. } && d.payloads[2].len() == len
+        if len == 4060 {
+            assert d.commands.len() == 4 && d.commands[3].body is .Ping
+            assert tx.datagram(0).len() == 4096
+        } else {
+            assert d.commands.len() == 3 && d.header.sent_time.is_none()
+            assert tx.datagram(0).len() == 4094
+        }
+    }
+}
+
+test "a full 4096 byte fragment reserves the checksum once" {
+    let (net, id) = batch_pair(4096, 4096, .Crc32, .Off)
+    let payload = fragment_pattern(8128)
+    net.nodes[CLIENT].engine.send(id, 0, payload, .Reliable)?
+    testnet_run_until(mut net, 1400)
+    for i in 0..2 {
+        let r = net.log[i]
+        assert r.from == CLIENT && r.bytes.len() == 4096
+        let d = fixture_decode(r.bytes, true)
+        assert d.commands.len() == 1 && d.commands[0].body is .SendFragment(f) && f.fragment_number == i.to_u32()
+        assert d.payloads[0].len() == 4064
+    }
+    assert net.nodes[SERVER].events.len() == 1
+    assert net.nodes[SERVER].events[0] is .Received { bytes, .. } && bytes == payload
+}
+
+test "a dropped first datagram is retried without losing order or timing out" {
+    let (net, id) = batch_pair(4096, 4096, .Crc32, .Off)
+    fault_link_drop_next(mut net.link, CLIENT, SERVER, 1)
+    let big = Vec.filled(4060, 1u8)
+    let small = Vec.filled(20, 2u8)
+    net.nodes[CLIENT].engine.send(id, 0, big, .Reliable)?
+    net.nodes[CLIENT].engine.send(id, 0, small, .Reliable)?
+    testnet_run_until(mut net, 34000)
+    let copies = 0u64
+    for r in net.log {
+        assert r.bytes.len() <= blenet.wire.MAXIMUM_MTU.to_u64()
+        if r.from == CLIENT && fixture_decode(r.bytes, true).payloads.contains(big) { copies += 1 }
+    }
+    assert copies == 2
+    assert net.nodes[CLIENT].events.is_empty()
+    assert net.nodes[CLIENT].engine.queued_bytes == 0
+    let events = net.nodes[SERVER].events
+    assert events.len() == 2
+    assert events[0] is .Received { bytes, .. } && bytes == big
+    assert events[1] is .Received { bytes, .. } && bytes == small
+}
